@@ -34,21 +34,38 @@ class _HomePageState extends State<HomePage> {
           IconButton(
             icon: const Icon(Icons.settings),
             tooltip: 'Trust settings',
-            onPressed: () => Navigator.of(context).push(MaterialPageRoute(
-                builder: (_) => const _SettingsPage())),
+            onPressed: () => Navigator.of(
+              context,
+            ).push(MaterialPageRoute(builder: (_) => const _SettingsPage())),
           ),
         ],
       ),
       body: _body(),
       bottomNavigationBar: c.sending != null ? _sendingBar(c.sending!) : null,
       floatingActionButton: (c.ready && _selected.isNotEmpty)
-          ? FloatingActionButton.extended(
-              onPressed: () {
-                c.sendDemoFiles(
-                    endpointIds: _selected.toList(), count: _fileCount);
-              },
-              icon: const Icon(Icons.send),
-              label: Text('Send to ${_selected.length}'),
+          ? Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                FloatingActionButton.small(
+                  heroTag: 'ping',
+                  tooltip: 'Send a small message (sendBytes)',
+                  onPressed: () => c.ping(_selected.toList()),
+                  child: const Icon(Icons.chat_bubble_outline),
+                ),
+                const SizedBox(height: 12),
+                FloatingActionButton.extended(
+                  heroTag: 'send',
+                  onPressed: () {
+                    c.sendDemoFiles(
+                      endpointIds: _selected.toList(),
+                      count: _fileCount,
+                    );
+                  },
+                  icon: const Icon(Icons.send),
+                  label: Text('Send to ${_selected.length}'),
+                ),
+              ],
             )
           : null,
     );
@@ -64,6 +81,24 @@ class _HomePageState extends State<HomePage> {
             'Grant them in system settings, then relaunch.',
       );
     }
+    final integration = c.integrationError;
+    if (integration != null) {
+      // A build problem (Info.plist / AndroidManifest), never a user choice.
+      return ListView(
+        padding: const EdgeInsets.all(24),
+        children: [
+          const Icon(Icons.build_circle, size: 48, color: Colors.red),
+          const SizedBox(height: 12),
+          const Text(
+            'Hopcast integration incomplete: the SDK did not start.',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 12),
+          for (final r in integration.missing) Text('• $r'),
+        ],
+      );
+    }
     if (!c.ready) {
       return const Center(child: CircularProgressIndicator());
     }
@@ -74,9 +109,10 @@ class _HomePageState extends State<HomePage> {
           MaterialBanner(
             leading: const Icon(Icons.cloud_off, color: Colors.orange),
             content: Text(
-                'Device enrollment failed (${c.provisionError}). Sharing is '
-                'disabled until the device is provisioned — go online and '
-                'relaunch.'),
+              'Device enrollment failed (${c.provisionError}). Sharing is '
+              'disabled until the device is provisioned — go online and '
+              'relaunch.',
+            ),
             actions: const [SizedBox.shrink()],
           ),
           const SizedBox(height: 16),
@@ -89,9 +125,11 @@ class _HomePageState extends State<HomePage> {
             title: Text(c.cloudStatus!),
             subtitle: c.lastHandoff == null
                 ? null
-                : Text('Last instruction ${c.lastHandoff!.instructionId}: '
+                : Text(
+                    'Last instruction ${c.lastHandoff!.instructionId}: '
                     '${c.lastHandoff!.status.name}, '
-                    '${c.lastHandoff!.bytesTotal ?? '?'} bytes'),
+                    '${c.lastHandoff!.bytesTotal ?? '?'} bytes',
+                  ),
           ),
         ],
         const SizedBox(height: 16),
@@ -121,21 +159,44 @@ class _HomePageState extends State<HomePage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('You are “${c.deviceName}”',
-                      style: const TextStyle(
-                          fontWeight: FontWeight.bold, fontSize: 16)),
+                  Text(
+                    'You are “${c.deviceName}”',
+                    style: const TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 16,
+                    ),
+                  ),
                   const SizedBox(height: 4),
-                  Row(children: [
-                    const Icon(Icons.podcasts, size: 16, color: Colors.green),
-                    const SizedBox(width: 4),
-                    const Text('Sharing on'),
-                    const SizedBox(width: 12),
-                    Icon(c.wifiOn ? Icons.wifi : Icons.wifi_off,
+                  Row(
+                    children: [
+                      const Icon(Icons.podcasts, size: 16, color: Colors.green),
+                      const SizedBox(width: 4),
+                      const Text('Sharing on'),
+                      const SizedBox(width: 12),
+                      Icon(
+                        c.wifiOn ? Icons.wifi : Icons.wifi_off,
                         size: 16,
-                        color: c.wifiOn ? Colors.green : Colors.orange),
-                    const SizedBox(width: 4),
-                    Text(c.wifiOn ? 'Wi-Fi on' : 'Wi-Fi off (slow)'),
-                  ]),
+                        color: c.wifiOn ? Colors.green : Colors.orange,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(c.wifiOn ? 'Wi-Fi on' : 'Wi-Fi off (slow)'),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    c.transport == null || c.transport!.isAutomatic
+                        ? 'Links: automatic (Bluetooth LE + Wi-Fi)'
+                        : 'Links: ${c.transport!.name} (migration)',
+                    style: TextStyle(color: Colors.grey.shade700),
+                  ),
+                  if (c.lastMessage != null) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      c.lastMessage!,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -152,9 +213,12 @@ class _HomePageState extends State<HomePage> {
         const SizedBox(width: 8),
         DropdownButton<int>(
           value: _fileCount,
-          items: const [1, 2, 3, 5]
-              .map((n) => DropdownMenuItem(value: n, child: Text('$n')))
-              .toList(),
+          items: const [
+            1,
+            2,
+            3,
+            5,
+          ].map((n) => DropdownMenuItem(value: n, child: Text('$n'))).toList(),
           onChanged: (v) => setState(() => _fileCount = v ?? 1),
         ),
         const Spacer(),
@@ -171,9 +235,10 @@ class _HomePageState extends State<HomePage> {
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(strokeWidth: 2)),
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
             SizedBox(width: 12),
             Text('Searching for nearby devices…'),
           ],
@@ -192,21 +257,50 @@ class _HomePageState extends State<HomePage> {
                 _selected.remove(n.endpointId);
               }
             }),
-            secondary: const CircleAvatar(child: Icon(Icons.devices)),
-            title: Text(n.displayName),
-            subtitle: Text(n.endpointId,
-                maxLines: 1, overflow: TextOverflow.ellipsis),
+            secondary: CircleAvatar(child: Icon(_platformIcon(n))),
+            title: Text(c.peers[n.endpointId]?.label ?? n.displayName),
+            subtitle: Text(
+              _peerLine(n),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
       ],
     );
+  }
+
+  IconData _platformIcon(HopcastNeighbor n) {
+    switch (c.peers[n.endpointId]?.platform) {
+      case HopcastPeerPlatform.ios:
+        return Icons.phone_iphone;
+      case HopcastPeerPlatform.android:
+        return Icons.phone_android;
+      default:
+        return Icons.devices;
+    }
+  }
+
+  /// What the SDK proposes for this peer (links, file cap); the app decides.
+  String _peerLine(HopcastNeighbor n) {
+    final info = c.peers[n.endpointId]?.info;
+    if (info == null) return n.endpointId;
+    final links = info.links.map((l) => l.name).join('+');
+    final cap = info.maxFileBytes == null
+        ? 'no size limit'
+        : 'max ${(info.maxFileBytes! / 1024).floor()} KB per send'
+              '${info.canUpgradeToWifi ? ' (more over Wi-Fi)' : ''}';
+    return '${info.platform.name} · ${links.isEmpty ? 'no link' : links} · $cap'
+        '${info.isForeground ? '' : ' · background'}';
   }
 
   Widget _receivedList() {
     if (c.received.isEmpty) {
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 8),
-        child: Text('No files received yet.',
-            style: TextStyle(color: Colors.grey.shade600)),
+        child: Text(
+          'No files received yet.',
+          style: TextStyle(color: Colors.grey.shade600),
+        ),
       );
     }
     return Column(
@@ -239,8 +333,10 @@ class _HomePageState extends State<HomePage> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(s.summary ?? s.label,
-                      style: const TextStyle(fontWeight: FontWeight.w600)),
+                  Text(
+                    s.summary ?? s.label,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
                   const SizedBox(height: 6),
                   if (!s.done)
                     LinearProgressIndicator(value: s.fraction)
@@ -249,6 +345,16 @@ class _HomePageState extends State<HomePage> {
                 ],
               ),
             ),
+            if (s.done && s.bluetoothCap != null)
+              TextButton(
+                onPressed: c.resendUnderCap,
+                child: const Text('Shrink & resend'),
+              ),
+            if (!s.done && s.transferId != null)
+              TextButton(
+                onPressed: c.cancelSending,
+                child: const Text('Cancel'),
+              ),
             if (s.done)
               IconButton(
                 icon: const Icon(Icons.close),
@@ -261,18 +367,23 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _sectionHeader(String title, IconData icon) {
-    return Row(children: [
-      Icon(icon, size: 20),
-      const SizedBox(width: 8),
-      Text(title,
-          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-    ]);
+    return Row(
+      children: [
+        Icon(icon, size: 20),
+        const SizedBox(width: 8),
+        Text(
+          title,
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+        ),
+      ],
+    );
   }
 
-  Widget _centered(
-      {required IconData icon,
-      required String title,
-      required String message}) {
+  Widget _centered({
+    required IconData icon,
+    required String title,
+    required String message,
+  }) {
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(32),
@@ -281,9 +392,10 @@ class _HomePageState extends State<HomePage> {
           children: [
             Icon(icon, size: 48, color: Colors.grey),
             const SizedBox(height: 16),
-            Text(title,
-                style:
-                    const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+            Text(
+              title,
+              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+            ),
             const SizedBox(height: 8),
             Text(message, textAlign: TextAlign.center),
           ],
@@ -327,8 +439,10 @@ class _SettingsPageState extends State<_SettingsPage> {
         children: [
           const Padding(
             padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
-            child: Text('Incoming requests from unknown devices',
-                style: TextStyle(fontWeight: FontWeight.bold)),
+            child: Text(
+              'Incoming requests from unknown devices',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
           ),
           RadioGroup<AcceptMode>(
             groupValue: _mode,
@@ -349,16 +463,24 @@ class _SettingsPageState extends State<_SettingsPage> {
             ),
           ),
           const Divider(),
-          _listSection('Allowed devices', _allow, Colors.green,
-              onRemove: (n) async {
-            await Trust.instance.clear(n);
-            _load();
-          }),
-          _listSection('Blocked devices', _block, Colors.red,
-              onRemove: (n) async {
-            await Trust.instance.clear(n);
-            _load();
-          }),
+          _listSection(
+            'Allowed devices',
+            _allow,
+            Colors.green,
+            onRemove: (n) async {
+              await Trust.instance.clear(n);
+              _load();
+            },
+          ),
+          _listSection(
+            'Blocked devices',
+            _block,
+            Colors.red,
+            onRemove: (n) async {
+              await Trust.instance.clear(n);
+              _load();
+            },
+          ),
         ],
       ),
     );
@@ -370,14 +492,21 @@ class _SettingsPageState extends State<_SettingsPage> {
     setState(() => _mode = m);
   }
 
-  Widget _listSection(String title, Set<String> names, Color color,
-      {required Future<void> Function(String) onRemove}) {
+  Widget _listSection(
+    String title,
+    Set<String> names,
+    Color color, {
+    required Future<void> Function(String) onRemove,
+  }) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-          child: Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
+          child: Text(
+            title,
+            style: const TextStyle(fontWeight: FontWeight.bold),
+          ),
         ),
         if (names.isEmpty)
           Padding(

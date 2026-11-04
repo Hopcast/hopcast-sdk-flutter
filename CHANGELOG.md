@@ -2,6 +2,115 @@
 
 All notable changes to `hopcast_flutter` are documented here.
 
+## 0.6.0
+
+Released 2026-11-04. Wraps the native SDKs **0.6.0** (iOS `HopcastKit`, was
+0.4.1 — Android `fr.hopcast:sdk-hopcast-android`, was 0.5.2): Bluetooth LE
+transports, **iPhone ↔ Android**, one automatic mode, typed outcomes. "The SDK
+proposes, the app decides." Release notes and migration (EN / FR):
+[doc/RELEASE_NOTES-0.6.0.md](doc/RELEASE_NOTES-0.6.0.md) ·
+[doc/RELEASE_NOTES-0.6.0.fr.md](doc/RELEASE_NOTES-0.6.0.fr.md).
+
+### Changed
+
+- **One automatic mode** on both platforms (Bluetooth LE + peer-to-peer Wi-Fi
+  between phones of the same platform); leave `build(offlineTransport:)` `null`.
+- `build()` checks the integration requirements (iOS `Info.plist`: Bluetooth
+  usage, `bluetooth-central` / `bluetooth-peripheral` background modes, local
+  network usage, `_<serviceId>._tcp` Bonjour service; Android: API ≥ 26, merged
+  manifest permissions, `connectedDevice` foreground service). When one is
+  missing the engine does not start (no silent fallback).
+- **Android binary**: resolved from the public static Maven repository
+  (`raw.githubusercontent.com/Hopcast/hopcast-sdk-android/main/maven`) instead
+  of the bundled `android/repo/`. Testing a local native build:
+  `HOPCAST_MAVEN_LOCAL=1`.
+- **iOS binary**: the public `HopcastKit.xcframework` (module `HopcastKit`)
+  replaces the privately built `HopcastSDKKit`; not committed in the source
+  repo, vendored in the public distribution.
+- A 0.6.0 phone does not see a 0.4.x phone (no more MultipeerConnectivity on
+  iOS nor Nearby on Android by default) unless you pin the migration transports
+  `iosNetworkAndMultipeer` / `androidNearby`.
+- Sender side (native): a rejected invitation ends in `failed` +
+  `transferFailed(invitationRejected)` (was `cancelled`); a recipient leaving
+  mid-send always gets `failed` + `transferFailed(peerDisconnected)`.
+- A send waiting for Wi-Fi whose recipient cannot bring Wi-Fi up fails with
+  `tooLargeForBluetooth`; the deprecated `sendFiles` above the Bluetooth cap of
+  an iPhone ↔ Android pair returns an id followed by
+  `transferFailed(tooLargeForBluetooth)` and `failed` per recipient.
+- Android: with a Bluetooth transport, `startSharing()` no longer stops /
+  restarts the session (that Nearby workaround would drop every link).
+- iOS legacy `bulkFinished`: a cancelled recipient reads `CANCELLED` (was
+  `PAYLOADFAILURE`); a failed recipient carries the precise reason.
+- Example: integration-error screen, required `Info.plist` keys,
+  `connectedDevice` service, `minSdk 26`, peers with capabilities,
+  `trySendFiles` with refusal handling and "shrink & resend", cancel,
+  `sendBytes`; Flutter 3.44 project migrations.
+- Removed internal scripts `tool/build_ios_xcframework.sh` and
+  `tool/build_android_aar.sh` (binaries now come from the native SDK releases).
+
+### Added
+
+- `build()` options: `bluetoothMaxFileBytes` (0…2 MiB, default 256 KiB),
+  `backgroundWifiUpgrade` (iOS only), `keepSharingInBackground` (Android only);
+  `offlineTransport` (`HopcastOfflineTransport`, deprecated on arrival:
+  migration escape hatch for a mixed rollout with 0.4.x phones —
+  `androidNearby`, `iosNetworkAndMultipeer`, `iosMultipeer`;
+  `bluetoothAndWifi` = `null`).
+- `buildOrThrow()`, `integrationError()`, `HopcastIntegrationException`,
+  `HopcastIntegrationRequirement`, `HopcastIntegrationRequirementKind`.
+- `missingPermissions()` (Android runtime permissions; empty on iOS);
+  `requestPermissions()` requests exactly those.
+- `offlineTransport()`, `peerInfo()`, `connectedPeers()`, `inviteNeighbors()`.
+- `peers` stream (`HopcastPeer` = neighbour + `HopcastPeerInfo`: platform,
+  links, Wi-Fi technologies, `maxFileBytes`, foreground, `canUpgradeToWifi`,
+  `alias`, `wouldBeRefused()`; `HopcastPeer.label`) — new
+  `EventChannel("hopcast/peers")`.
+- `trySendFiles()` → `HopcastSendFilesResult` (`started(transferId)` /
+  `refused(HopcastSendRefusalReason)`: `notReady`, `sourceUnreadable`,
+  `noConnectedRecipient`, `tooLargeForBluetooth`).
+- `cancelTransfer()` (any state, all recipients, either side; legacy bulk ids
+  accepted on iOS).
+- `sendBytes()` + `appBytes` stream (≤ 24 000 bytes) — new
+  `EventChannel("hopcast/appBytes")`.
+- `pendingPayloads` stream (`HopcastPendingPayload`, Bluetooth wake) — new
+  `EventChannel("hopcast/pendingPayloads")`.
+- `outgoingPendingPayloads` stream (`HopcastOutgoingPendingPayload`) — new
+  `EventChannel("hopcast/outgoingPendingPayloads")`.
+- Transfer events: new `stateChanged` type (`HopcastTransferState`), `endpointId`
+  on peer events, cross-platform `reasonCode` → typed
+  `HopcastTransferErrorReason` (`errorReason` on events and bulk outcomes,
+  incl. `connectionTimeout`, `invitationRejected`, `sourceUnreadable`,
+  `tooLargeForBluetooth`); `HopcastOfflineTransport.isAutomatic`.
+- iOS: early native build on launch from the last configuration
+  (`HopcastEarlyBuild`, opt-out `HopcastEarlyBuild = NO` in `Info.plist`), so a
+  Bluetooth background relaunch works before Dart runs; `pendingPayloads` and
+  invitations received before Dart listens are replayed.
+- Constants `kHopcastFlutterVersion`, `kHopcastDefaultBluetoothMaxFileBytes`,
+  `kHopcastMaxBluetoothMaxFileBytes`, `kHopcastMaxAppBytes`.
+- `tool/fetch_ios_sdk.sh` and `tool/native_sdks.env` (pinned native references).
+
+### Fixed
+
+- Android, Bluetooth LE (native SDK 0.6.0): a file no longer stays at 100 %
+  and then fails after 10 s; the sender keeps at most 16 KiB ahead of the last
+  PONG. No wire format change.
+
+### Deprecated (still working, removal planned for 1.0)
+
+- `sendFiles()` → `trySendFiles()`.
+- `HopcastTransferEvent.reason` / `HopcastTransferOutcome.reason` (platform
+  spelling) → `errorReason` (typed).
+- `build(offlineTransport:)` → leave it `null` (automatic mode).
+
+### Not exposed
+
+- The experimental Android access point → iPhone Wi-Fi path
+  (`setCrossPlatformWifi` / `WifiSecretSealer`): the native SDKs no longer
+  expose it, and there is no plugin hook.
+- Android-only native extras (`activeTransfers`, `disconnect`, foreground
+  service helpers, trust store…) and iOS-only `.multipeer` specifics beyond the
+  transport choice.
+
 ## 0.4.1
 
 Android native core `sdk-hopcast-android` **0.5.1 → 0.5.2** (published

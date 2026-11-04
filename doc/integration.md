@@ -2,7 +2,50 @@
 
 This guide covers everything a host app must configure to use `hopcast_flutter`.
 For the full API surface see [api.md](api.md); for platform-specific behaviour
-see [platform_notes.md](platform_notes.md).
+see [platform_notes.md](platform_notes.md). French version:
+[integration.fr.md](integration.fr.md).
+
+**There is no transport to choose.** The native SDKs 0.6.0 run one automatic
+mode: Bluetooth LE for discovery, wake-up, messages and small files, and a
+silent switch to peer-to-peer Wi-Fi for large files between phones of the same
+platform (iPhone: Network.framework / AWDL; Android: Wi-Fi Direct, Wi-Fi Aware
+as fallback). iPhone ↔ Android uses Bluetooth only.
+
+**The SDK imposes its requirements.** `build()` checks the items of §R below; if
+one is missing it does **not** start the device-to-device engine and reports
+every missing item ([`integrationError()`](api.md#integration-requirements-060),
+or a `HopcastIntegrationException` thrown by `buildOrThrow()`). No silent
+fallback.
+
+---
+
+## R. Requirements checked by `build()` (summary)
+
+| Platform | Requirement | Reported as (`HopcastIntegrationRequirementKind`) |
+|---|---|---|
+| iOS | `NSBluetoothAlwaysUsageDescription` (non-empty) | `infoPlistKey` |
+| iOS | `UIBackgroundModes` contains `bluetooth-central` **and** `bluetooth-peripheral` | `backgroundMode` |
+| iOS | `NSLocalNetworkUsageDescription` (non-empty) | `infoPlistKey` |
+| iOS | `NSBonjourServices` contains `_<serviceId>._tcp` | `bonjourService` |
+| Android | device on API level 26+ | `minApiLevel` |
+| Android | the SDK's merged manifest permissions (missing only if you removed them with `tools:node="remove"`) | `manifestPermission` |
+| Android | a `<service>` with `android:foregroundServiceType="connectedDevice"` (e.g. the SDK's `HopcastService`), checked on API 29+ | `foregroundService` |
+
+```dart
+try {
+  await HopcastFlutter.instance.buildOrThrow(deviceId: name, serviceId: 'myapp');
+} on HopcastIntegrationException catch (e) {
+  // A build / manifest problem, never a user choice: fail loudly in development.
+  debugPrint('Hopcast integration incomplete: ${e.missing}');
+}
+// or: await build(...); final e = await HopcastFlutter.instance.integrationError();
+```
+
+While the error is set: `startSharing`, `enableOnlineMode` do nothing,
+`trySendFiles` returns `refused(notReady)`, `connectedPeers()` is empty.
+Provisioning keeps working. Fix `Info.plist` / `AndroidManifest.xml` and
+relaunch. Android runtime permissions the **user** has not granted yet are not
+an integration error: see `missingPermissions()` (§2.4).
 
 ---
 
@@ -14,7 +57,7 @@ dependencies:
   hopcast_flutter:
     git:
       url: https://github.com/Hopcast/hopcast-sdk-flutter
-      ref: 0.4.1   # release tag
+      ref: 0.6.0   # release tag
 ```
 
 ```bash
@@ -36,9 +79,10 @@ manual wiring in `MainActivity` or `AppDelegate`.
 await HopcastFlutter.instance.build(deviceId: 'My-Phone', serviceId: 'myapp');
 ```
 
-On **iOS** this value must match the `NSBonjourServices` entries in `Info.plist`
-(see §3). If it doesn't, iOS silently blocks the Bonjour service — no discovery,
-no prompt.
+On **iOS** `_<serviceId>._tcp` must be listed in `NSBonjourServices` in
+`Info.plist` (see §3); `build()` checks it (`bonjourService`). The value is
+normalized (lowercase letters, digits and `-`, at most 15 characters): use a
+value that already has that form.
 
 If you omit `serviceId`, it defaults to `'hopcast'` (Android additionally falls
 back to the host package name when the value is blank). **Always set it
@@ -50,13 +94,17 @@ explicitly** for a shipped app.
 
 ### 2.1 Min SDK
 
-Hopcast requires **`minSdkVersion 21`** (Android 5.0). In `android/app/build.gradle`
-(or `build.gradle.kts`):
+The device-to-device engine needs **API level 26** (Android 8.0) on the device;
+below, `build()` reports `minApiLevel` and the engine does not start. The
+library itself still compiles with `minSdk 21`; set your app's `minSdk` to 26
+to keep older devices out of the store. Large files over Wi-Fi Direct (no system
+dialog) need API 29+; on API 26–28 `canUpgradeToWifi` is `false` and larger
+files are refused with `tooLargeForBluetooth`.
 
 ```kotlin
 // build.gradle.kts
 defaultConfig {
-    minSdk = maxOf(flutter.minSdkVersion, 21)
+    minSdk = maxOf(flutter.minSdkVersion, 26)
 }
 ```
 
@@ -137,42 +185,79 @@ android {
 
 ### 2.4 Permissions
 
-All Nearby/Bluetooth/Wi-Fi/location permissions are **declared by the bundled
-AAR** and merged into your app automatically — you do **not** need to add
-`<uses-permission>` entries yourself. But on Android 6+ they must be **requested
-at runtime**:
+All Bluetooth / Wi-Fi / location / foreground-service permissions are **declared
+by the bundled AAR** and merged into your app automatically — you do **not**
+need to add `<uses-permission>` entries yourself. **Do not remove them** with
+`tools:node="remove"`: `build()` reports a removed one as `manifestPermission`.
+
+Runtime permissions must then be **granted by the user** before
+`startSharing()`. They are not an integration error: the engine is built, but
+Bluetooth and Wi-Fi stay silent until they are granted.
 
 ```dart
-final granted = await HopcastFlutter.instance.requestPermissions();
-if (!granted) {
-  // Nearby sharing cannot start — inform the user.
+final missing = await HopcastFlutter.instance.missingPermissions(); // [] on iOS
+if (missing.isNotEmpty) {
+  final granted = await HopcastFlutter.instance.requestPermissions();
+  if (!granted) {
+    // Nearby sharing cannot start — inform the user.
+  }
 }
 ```
 
-`getRequiredPermissions()` returns the exact list for the current API level if
-you want to drive your own consent UX. The set spans, by API level:
+`getRequiredPermissions()` returns the full list for the current API level if
+you want to drive your own consent UX:
 
-| API level | Permissions |
-|---|---|
-| all | `INTERNET`, `ACCESS_WIFI_STATE`, `CHANGE_WIFI_STATE`, `ACCESS_NETWORK_STATE` |
-| 21–30 | `BLUETOOTH`, `BLUETOOTH_ADMIN` |
-| ≤28 | `ACCESS_COARSE_LOCATION` |
-| ≥29 | `ACCESS_FINE_LOCATION` |
-| ≥31 | `BLUETOOTH_ADVERTISE`, `BLUETOOTH_CONNECT`, `BLUETOOTH_SCAN` |
-| ≥33 | `NEARBY_WIFI_DEVICES` |
+| API level | Runtime permissions | User-facing group |
+|---|---|---|
+| 31+ (Android 12+) | `BLUETOOTH_SCAN`, `BLUETOOTH_CONNECT`, `BLUETOOTH_ADVERTISE` | "Nearby devices" |
+| 33+ (Android 13+) | `NEARBY_WIFI_DEVICES` (Wi-Fi Direct / Aware), `POST_NOTIFICATIONS` | "Nearby devices", "Notifications" |
+| 29–32 | `ACCESS_FINE_LOCATION` (+ `ACCESS_COARSE_LOCATION` on 31–32) | "Location" |
+| 26–28 | `ACCESS_COARSE_LOCATION` | "Location" |
 
-> **Android 13+**: `NEARBY_WIFI_DEVICES` is **required** for the transfer to rise
-> to Wi-Fi. Without it everything stays on (slow) Bluetooth. `requestPermissions()`
-> covers it — don't skip it in your consent flow.
+### 2.4b Foreground service `connectedDevice` (required)
 
-### 2.5 The bundled AAR
+The SDK needs a live process to keep Bluetooth links, scan and advertising in
+the background and in Doze. **Declare a foreground service of type
+`connectedDevice`** in `android/app/src/main/AndroidManifest.xml` — the SDK's
+own `HopcastService`, or give your own foreground service that type. Without it
+`build()` reports `foregroundService` and the engine does not start:
 
-The SDK is shipped as a self-contained local Maven repo inside the plugin
-(`android/repo/`, binary only — `sdk-hopcast-android:0.5.2`). Its POM/module
-pulls the SDK's transitive dependencies, which resolve from the consumer's
-`google()` / `mavenCentral()` — including `io.netty:netty-codec-http`, the
-WebSocket transport of the online mode. Nothing extra to declare (with plugin
-0.4.0 / SDK 0.5.1 online mode never reached `cloudReady` without it).
+```xml
+<application …>
+    <service
+        android:name="fr.hopcast.sdk.service.HopcastService"
+        android:exported="false"
+        android:foregroundServiceType="connectedDevice" />
+</application>
+```
+
+The SDK merges `FOREGROUND_SERVICE` and `FOREGROUND_SERVICE_CONNECTED_DEVICE`.
+Apps that target API 34+ declare the `connectedDevice` foreground service use in
+the Play Console.
+
+**Background.** By default the plugin stops advertising + discovery when the app
+goes to the background. For Bluetooth links in the background pass
+`keepSharingInBackground: true` to `build()` **and** start the service from a
+**visible** activity after the Bluetooth permissions are granted (Android 14+
+refuses `startForeground(connectedDevice)` otherwise). The plugin does not start
+it for you: start `HopcastService` (or your own service) from your native code.
+
+### 2.5 The native AAR (Maven)
+
+Since 0.6.0 the SDK (`fr.hopcast:sdk-hopcast-android:0.6.0`, binary only, R8
+hardened) is resolved from the **public static Maven repository**
+`https://raw.githubusercontent.com/Hopcast/hopcast-sdk-android/main/maven`. The
+plugin injects that repository (restricted to the `fr.hopcast` group) into
+every Gradle project of your build: nothing to declare. If your
+`settings.gradle(.kts)` uses `RepositoriesMode.FAIL_ON_PROJECT_REPOS`, add the
+repository to `dependencyResolutionManagement` yourself.
+
+The POM pulls the SDK's transitive dependencies from your `google()` /
+`mavenCentral()` (Nearby, OkHttp, HiveMQ, `io.netty:netty-codec-http`…).
+
+Testing a locally built native SDK only: `HOPCAST_MAVEN_LOCAL=1 flutter build apk`
+(or the Gradle property `hopcastMavenLocal=true`) resolves `fr.hopcast:*` from
+`~/.m2` first.
 
 ### 2.6 R8 / minified release builds
 
@@ -199,33 +284,57 @@ target → General), and in `ios/Podfile`:
 platform :ios, '15.0'
 ```
 
-### 3.2 Info.plist keys
+### 3.2 Info.plist entries (required)
 
-Add these to `ios/Runner/Info.plist`. **`NSBonjourServices` must match your
-`serviceId`** (`_<serviceId>._tcp` and `_<serviceId>._udp`):
+Add these to `ios/Runner/Info.plist`. **All five are checked by `build()`**; if
+one is missing the engine does not start (`integrationError()`):
 
 ```xml
+<key>NSBluetoothAlwaysUsageDescription</key>
+<string>Used to exchange messages and files with nearby phones, without a network.</string>
 <key>NSLocalNetworkUsageDescription</key>
-<string>Used to discover and share files with nearby devices.</string>
+<string>Used to send large files to nearby iPhones.</string>
 <key>NSBonjourServices</key>
 <array>
-    <string>_myapp._tcp</string>
-    <string>_myapp._udp</string>
+    <string>_myapp._tcp</string>   <!-- _<serviceId>._tcp -->
 </array>
-<key>NSBluetoothAlwaysUsageDescription</key>
-<string>Used to discover nearby devices for file sharing.</string>
+<key>UIBackgroundModes</key>
+<array>
+    <string>bluetooth-central</string>
+    <string>bluetooth-peripheral</string>
+</array>
 ```
 
-There is no explicit API to request the "Local Network" permission on iOS: the
-system prompt appears automatically on the first Bonjour discovery (i.e. the
-first `startSharing()`). `requestPermissions()` returns `true` best-effort so
-your Dart flow can proceed to `build()` + `startSharing()`.
+| Entry | Why | Missing → |
+|---|---|---|
+| `NSBluetoothAlwaysUsageDescription` | Bluetooth LE: discovery, wake-up, messages, small files, iPhone ↔ Android | `infoPlistKey` |
+| `UIBackgroundModes` `bluetooth-central` + `bluetooth-peripheral` | links in the background and screen locked, relaunch after the system terminated the app (state restoration) | `backgroundMode` |
+| `NSLocalNetworkUsageDescription` | peer-to-peer Wi-Fi (Network.framework / AWDL) for large files between iPhones | `infoPlistKey` |
+| `NSBonjourServices` `_<serviceId>._tcp` | same | `bonjourService` |
 
-### 3.3 The bundled XCFramework
+Background modes are `Info.plist` keys: no entitlement is needed, a wildcard
+provisioning profile is enough. `_<serviceId>._udp` is only needed by the
+deprecated MultipeerConnectivity migration transports (§7).
 
-The SDK ships as `ios/Frameworks/HopcastSDKKit.xcframework` (device + simulator
-slices, binary only). CocoaPods vendors it automatically via the plugin's
-podspec — nothing extra to declare.
+There is no explicit API to request the Bluetooth / "Local Network" permissions
+on iOS: the system prompts on first use (the first `startSharing()`). A user who
+refuses Bluetooth is a runtime state, not an integration error: the SDK keeps
+running and finds no peer. `requestPermissions()` returns `true` best-effort and
+`missingPermissions()` is always empty.
+
+**Background relaunch.** iOS may relaunch a terminated app in the background for
+a Bluetooth event; the SDK must then be built during launch. The plugin does it
+by itself from the configuration of the last successful `build()` (see
+[lifecycle.md](lifecycle.md#ios-early-build-on-launch)). Nothing to add to your
+`AppDelegate`.
+
+### 3.3 The XCFramework (HopcastKit)
+
+The SDK is the public binary `HopcastKit.xcframework` 0.6.0 (device + simulator
+slices, library evolution, iOS 14+), vendored by the plugin's podspec from
+`ios/Frameworks/` — nothing to declare. In the published package it is already
+in place. (Plugin ≤ 0.4.x vendored a privately built `HopcastSDKKit`; the
+module name changed, the Dart API did not.)
 
 > **Testing transfers requires two real devices.** The simulator builds and links
 > fine, but iOS peer discovery/transfer only works on hardware.
@@ -237,16 +346,23 @@ podspec — nothing extra to declare.
 ```dart
 final hopcast = HopcastFlutter.instance;
 
-// Permissions → build → provision (once, online) → start.
-await hopcast.requestPermissions();
-await hopcast.build(deviceId: myUniqueName, serviceId: 'myapp');
+// build (checks the integration) → permissions → provision (once, online) → start.
+try {
+  await hopcast.buildOrThrow(deviceId: myUniqueName, serviceId: 'myapp');
+} on HopcastIntegrationException catch (e) {
+  debugPrint('$e'); // names every missing Info.plist / manifest entry
+  return;
+}
+if ((await hopcast.missingPermissions()).isNotEmpty) {
+  await hopcast.requestPermissions();
+}
 if (!await hopcast.isProvisioned()) {
   await hopcast.provision(sdkKey: 'pk_live_…', userId: user.id);
 }
 await hopcast.startSharing();
 
-// Neighbours (full snapshot on every change).
-final sub = hopcast.neighbors.listen((peers) { /* update UI */ });
+// Neighbours with capabilities (full snapshot on every change).
+final sub = hopcast.peers.listen((peers) { /* update UI with peer.label */ });
 
 // Transfer events (invitations, progress, completion).
 final evs = hopcast.transferEvents.listen((e) async {
@@ -284,7 +400,7 @@ Since 0.3.0 the SDK requires a **provisioned device identity**:
 - The identity is persisted in the platform secure store, survives restarts,
   and stays valid **offline indefinitely**. Guard with `isProvisioned()` to
   skip the call on later launches.
-- **Until provisioned, the SDK is inert**: `startSharing`, `sendFiles`,
+- **Until provisioned, the SDK is inert**: `startSharing`, `trySendFiles` (→ `notReady`),
   `acceptTransfer`… silently do nothing. Sharing starts automatically once
   `provision` succeeds if it had been requested.
 - Exchange reporting is automatic: transfers are recorded on-device and
@@ -304,7 +420,7 @@ By default (`HopcastMode.offlineOnly`) nothing changes. To let the Hopcast
 backend orchestrate D2D transfers, build in `onlineOnly` or `hybrid`:
 
 ```dart
-await hopcast.build(
+await hopcast.buildOrThrow(
   deviceId: 'My-Phone',
   serviceId: 'myapp',
   mode: HopcastMode.hybrid,
@@ -326,11 +442,13 @@ final needId = await hopcast.declareNeed(contentId: 'content-43', ttlSeconds: 36
 
 - The cloud session authenticates with the provisioned identity — no extra
   credential. `deviceUuid()` returns the backend `device_id`, which is also the
-  name advertised to peers in online / hybrid mode.
+  name advertised to peers in online / hybrid mode; the `deviceId` given to
+  `build()` travels next to it as `HopcastPeerInfo.alias`. Show `peer.label`
+  (`alias ?? displayName`).
 - `hybrid`: `startSharing`/`stopSharing` drive the offline (user-initiated)
   subsystem, `enableOnlineMode`/`disableOnlineMode` the cloud one; both can be
   on at the same time. `onlineOnly`: only the cloud flow.
-- Don't call `declareNeed` while one of your own `sendFiles` is still running
+- Don't call `declareNeed` while one of your own sends is still running
   (wait for its `bulkFinished`): the orchestrated delivery would compete with
   it for the device's single D2D link. The Android SDK 0.5.2 serializes these
   cases natively, but the plugin does not expose its transfer-state API (not
@@ -355,3 +473,36 @@ Without push, the cloud session still works whenever the app is alive.
 **Android:** the native SDK declares `firebase-messaging` as `compileOnly`;
 apps using push already ship it via `firebase_messaging`. Without it the SDK
 degrades to "no push".
+
+---
+
+## 7. Migration
+
+### From plugin 0.4.x
+
+1. Bump the dependency to `ref: 0.6.0`. The 0.4.x Dart API still compiles.
+2. **Add the requirements of §R**: the five iOS `Info.plist` entries (0.4.x only
+   needed the local network ones) and, on Android, the `connectedDevice`
+   foreground service (§2.4b); raise the app `minSdk` to 26. Without them the
+   engine does not start (`integrationError()`).
+3. **0.6.0 phones do not see 0.4.x phones**: 0.4.x used MultipeerConnectivity
+   (iOS) and Nearby Connections (Android); 0.6.0 uses Bluetooth LE + Wi-Fi.
+   During a mixed-version rollout only, the deprecated escape hatch
+   `build(offlineTransport: …)` keeps talking to 0.4.x phones:
+   - iOS: `HopcastOfflineTransport.iosNetworkAndMultipeer` (Network.framework
+     first, MultipeerConnectivity fallback) or `iosMultipeer`; add
+     `_<serviceId>._udp` to `NSBonjourServices`.
+   - Android: `HopcastOfflineTransport.androidNearby`.
+   These values give up Bluetooth (no background, no iPhone ↔ Android, no
+   `peers` capabilities). The integration requirements are still checked.
+   **Remove the option once every phone runs 0.6.0.**
+4. Prefer `trySendFiles` to `sendFiles` (typed refusals); read
+   `peerInfo()` / `peers` (`maxFileBytes`, `canUpgradeToWifi`) before sending
+   media.
+5. A rejected invitation now ends, for that recipient, in `stateChanged(failed)`
+   + `transferFailed(invitationRejected)` (0.4.x: cancelled); a recipient
+   leaving mid-send always gets `failed` + `peerDisconnected`. Update UI code
+   that treated "cancelled" as "rejected" (`HopcastTransferEvent.wasRejected`
+   covers both).
+6. `switch` statements over `HopcastTransferErrorReason` gain
+   `tooLargeForBluetooth` (and `connectionTimeout`).

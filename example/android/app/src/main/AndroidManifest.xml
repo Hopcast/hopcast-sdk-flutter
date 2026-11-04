@@ -25,6 +25,17 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <!-- Hopcast 0.6.0 requirement (checked by build()): a foreground
+             service of type connectedDevice keeps Bluetooth links, scan and
+             advertising alive in the background / Doze. Declare the SDK's
+             HopcastService (or give your own foreground service this type).
+             The SDK merges the matching FOREGROUND_SERVICE_CONNECTED_DEVICE
+             permission. Start it from a visible activity once the Bluetooth
+             permissions are granted (and set keepSharingInBackground: true). -->
+        <service
+            android:name="fr.hopcast.sdk.service.HopcastService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data

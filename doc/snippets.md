@@ -2,16 +2,26 @@
 
 Short, copy-paste recipes. See [`example/`](../example/) for the whole flow.
 
-## Bootstrap (permissions → build → provision → share)
+## Bootstrap (build → permissions → provision → share)
 
 ```dart
 final hopcast = HopcastFlutter.instance;
 
-if (!await hopcast.requestPermissions()) {
+try {
+  // No transport to choose; checks Info.plist / manifest requirements.
+  await hopcast.buildOrThrow(deviceId: myUniqueName, serviceId: 'myapp');
+} on HopcastIntegrationException catch (e) {
+  // Build problem (missing Info.plist key, connectedDevice service…).
+  for (final r in e.missing) {
+    log('Hopcast requirement missing: $r');
+  }
+  return;
+}
+if ((await hopcast.missingPermissions()).isNotEmpty &&
+    !await hopcast.requestPermissions()) {
   // Inform the user: nearby sharing can't start.
   return;
 }
-await hopcast.build(deviceId: myUniqueName, serviceId: 'myapp');
 
 // One-time online enrollment; the SDK is inert until it succeeds once.
 if (!await hopcast.isProvisioned()) {
@@ -37,33 +47,85 @@ final sub = hopcast.neighbors.listen((peers) {
 });
 ```
 
-## Send files to selected peers, with progress
+## Send files to selected peers, with progress (0.6.0)
 
 ```dart
-final bulkId = await hopcast.sendFiles(
-  endpointIds: selectedPeers.map((n) => n.endpointId).toList(), // resolve fresh!
+final ids = selectedPeers.map((p) => p.endpointId).toList(); // resolve fresh!
+final r = await hopcast.trySendFiles(
+  endpointIds: ids,
   filePaths: ['/path/a.bin', '/path/b.jpg'],
   metadata: 'My caption',
 );
-if (bulkId == null) {
-  // Nothing could be sent (no readable file / no reachable peer).
+if (r.isRefused) {
+  // Nothing was created, no event will follow. The app decides.
+  switch (r.refusalReason!) {
+    case HopcastSendRefusalReason.tooLargeForBluetooth:
+      // Bluetooth-only peer (e.g. iPhone <-> Android): shrink under the cap.
+      final cap = (await hopcast.peerInfo(ids.first))?.maxFileBytes;
+      print('Recompress under $cap bytes, or give up');
+      break;
+    default:
+      print('Not sent: ${r.refusalReason!.name}');
+  }
+  return;
 }
 
-hopcast.transferEvents.where((e) => !e.isReceiver).listen((e) {
+final transferId = r.transferId!;
+hopcast.transferEvents
+    .where((e) => !e.isReceiver && e.transferId == transferId)
+    .listen((e) {
   switch (e.type) {
     case HopcastTransferType.transferProgress:
       final pct = ((e.progressFraction ?? 0) * 100).round();
       print('Sending to ${e.peerName}: $pct%');
       break;
-    case HopcastTransferType.bulkFinished:
-      final ok = e.outcomes?.where((o) => o.isSuccess).length ?? 0;
-      final total = e.outcomes?.length ?? 0;
-      print('Delivered to $ok/$total peers');
+    case HopcastTransferType.transferFailed:
+      // invitationRejected, connectionTimeout, tooLargeForBluetooth (Wi-Fi off/lost)…
+      print('${e.peerName}: ${e.errorReason?.name}');
+      break;
+    case HopcastTransferType.stateChanged:
+      if (e.isTerminalState) print('${e.peerName}: ${e.state!.name}');
       break;
     default:
       break;
   }
 });
+
+// Above the Bluetooth cap with a same-platform peer: the send waits for Wi-Fi.
+hopcast.outgoingPendingPayloads
+    .where((p) => p.transferId == transferId)
+    .listen((p) => print('Waiting for Wi-Fi with ${p.recipient.displayName} '
+        '(${p.upgrade.name}, until ${p.expiresAt})'));
+
+// Changed your mind (e.g. the content already reached its destination):
+await hopcast.cancelTransfer(transferId); // then only stateChanged(cancelled)
+```
+
+## Peers and their capabilities (0.6.0)
+
+```dart
+hopcast.peers.listen((peers) {
+  for (final p in peers) {
+    final info = p.info; // null before the first Bluetooth HELLO
+    print('${p.label} ${p.platform.name} '
+        'links=${info?.links.map((l) => l.name)} max=${info?.maxFileBytes} '
+        'wifiLater=${info?.canUpgradeToWifi}');
+    // Decide before sending a 2 MB photo:
+    if (info != null && info.wouldBeRefused(2000000)) {
+      // iPhone <-> Android: recompress under info.maxFileBytes first.
+    }
+  }
+});
+```
+
+## Small messages (0.6.0)
+
+```dart
+hopcast.appBytes.listen((m) => print('${m.from.displayName}: ${utf8.decode(m.bytes)}'));
+await hopcast.sendBytes(
+  endpointIds: [peer.endpointId],
+  bytes: Uint8List.fromList(utf8.encode('hello')), // ≤ 24 000 bytes
+);
 ```
 
 ## Receive: approve invitations and collect files

@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -24,6 +26,51 @@
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<!-- ============================================================ -->
+	<!--   Hopcast — required entries (HopcastKit 0.6.0).         -->
+	<!--   build() checks all of them; if one is missing the SDK does  -->
+	<!--   not start its engine and reports integrationError.          -->
+	<!--   NSBonjourServices: _<serviceId>._tcp, here "hopcastdemo"     -->
+	<!--   (kDemoServiceId in main.dart).                              -->
+	<!--   UIBackgroundModes bluetooth-central + bluetooth-peripheral: -->
+	<!--   links in the background, relaunch after termination.       -->
+	<!-- ============================================================ -->
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Used to exchange messages and files with nearby phones, without a network.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Used to send large files to nearby iPhones.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_hopcastdemo._tcp</string>
+	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>bluetooth-central</string>
+		<string>bluetooth-peripheral</string>
+	</array>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneClassName</key>
+					<string>UIWindowScene</string>
+					<key>UISceneConfigurationName</key>
+					<string>flutter</string>
+					<key>UISceneDelegateClassName</key>
+					<string>FlutterSceneDelegate</string>
+					<key>UISceneStoryboardFile</key>
+					<string>Main</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
+	<key>UIApplicationSupportsIndirectInputEvents</key>
+	<true/>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
 	<key>UIMainStoryboardFile</key>
@@ -41,23 +88,5 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
-	<key>CADisableMinimumFrameDurationOnPhone</key>
-	<true/>
-	<key>UIApplicationSupportsIndirectInputEvents</key>
-	<true/>
-	<!-- ============================================================ -->
-	<!--   Hopcast (Bonjour / local network) — required keys           -->
-	<!--   NSBonjourServices MUST match the serviceId passed to build  -->
-	<!--   (here "hopcastdemo" from kDemoServiceId in main.dart).      -->
-	<!-- ============================================================ -->
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>Used to discover and share files with nearby devices.</string>
-	<key>NSBonjourServices</key>
-	<array>
-		<string>_hopcastdemo._tcp</string>
-		<string>_hopcastdemo._udp</string>
-	</array>
-	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>Used to discover nearby devices for file sharing.</string>
 </dict>
 </plist>

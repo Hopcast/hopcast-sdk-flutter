@@ -1,22 +1,47 @@
 # Troubleshooting
 
+French version: [troubleshooting.fr.md](troubleshooting.fr.md).
+
+## Nothing works: `integrationError()` / `HopcastIntegrationException`
+
+Since 0.6.0 the SDK refuses to start its engine when the app misses an
+integration requirement, and names each one (`e.missing`):
+
+| Missing item | Fix |
+|---|---|
+| `Info.plist: NSBluetoothAlwaysUsageDescription` / `NSLocalNetworkUsageDescription` | add the key with a non-empty text |
+| `Info.plist: UIBackgroundModes must contain bluetooth-central` / `bluetooth-peripheral` | add both background modes (no entitlement needed) |
+| `Info.plist: NSBonjourServices must contain _<serviceId>._tcp` | add `_<serviceId>._tcp` with the exact `serviceId` passed to `build()` |
+| `AndroidManifest: a <service> with android:foregroundServiceType="connectedDevice"` | declare `fr.hopcast.sdk.service.HopcastService` (or type your own foreground service) — [integration.md §2.4b](integration.md#24b-foreground-service-connecteddevice-required) |
+| `AndroidManifest: permission android.permission.…` | remove the `tools:node="remove"` that strips it |
+| `Android API level 26 (device runs …)` | the device is too old for the device-to-device engine; set `minSdk 26` to keep it out of the store |
+
+Then rebuild and relaunch (the check runs at `build()`). Symptoms while the
+error is set: `startSharing()` does nothing, `trySendFiles` returns
+`refused(notReady)`, no neighbours. Use `buildOrThrow()` in development so the
+problem cannot go unnoticed.
+
 ## No devices are discovered
 
 - **Device not provisioned.** Since 0.3.0 the SDK is **inert** until
   `provision()` has succeeded once on the device: `startSharing()` silently
   no-ops (a warning shows in the native logs). Check `isProvisioned()` and call
   `provision(sdkKey: …, userId: …)` while online.
+- **Integration error.** See above: check `integrationError()`.
 - **Different `serviceId`.** Both devices must build with the **same** `serviceId`.
-  On iOS it must also match `NSBonjourServices` (`_<serviceId>._tcp` / `_udp`).
-- **Cross-platform.** iOS↔Android never discover each other. Test iOS↔iOS or
-  Android↔Android.
-- **`startSharing()` not called** (or the app is backgrounded). Discovery only runs
-  while foreground.
-- **Permissions denied** (Android). Without Bluetooth/location/nearby permissions
-  there is no discovery. Re-check `requestPermissions()`.
-- **iOS Local Network prompt dismissed.** If the user denied "Local Network",
-  discovery is blocked. Re-enable it in iOS Settings → your app → Local Network.
-- **Radios off.** Turn Bluetooth on (both) and Wi-Fi on (for throughput).
+- **Mixed versions.** A 0.6.0 phone sees neither a plugin 0.4.x phone nor a
+  0.6.0 phone built with a deprecated migration transport. Check
+  `offlineTransport()` on both sides: `bluetoothAndWifi` everywhere. During a mixed
+  rollout see [integration.md §7](integration.md#7-migration).
+- **`startSharing()` not called** (or the Android app is backgrounded without
+  `keepSharingInBackground`).
+- **Permissions not granted** (Android). `missingPermissions()` must be empty:
+  without the Bluetooth ("Nearby devices") / location permissions there is no
+  discovery.
+- **iOS Bluetooth prompt refused.** A runtime state, not an integration error:
+  the SDK runs and finds nobody. Re-enable it in iOS Settings → your app →
+  Bluetooth (and Local Network for large files).
+- **Radios off.** Turn Bluetooth on (both).
 - Give it a few seconds — calling `startSharing()` again (e.g. reopening the
   sharing screen) is safe and refreshes discovery.
 
@@ -25,7 +50,8 @@
 - The user may have selected "Don't ask again". Send them to app settings.
 - On Android 12+, location must be enabled system-wide for BLE scanning to yield
   results in some OEM builds.
-- Verify `getRequiredPermissions()` against what your consent UI actually requests.
+- Verify `missingPermissions()` / `getRequiredPermissions()` against what your
+  consent UI actually requests.
 
 ## Build fails: "requires core library desugaring"
 
@@ -39,10 +65,15 @@ Add the packaging `excludes` / `pickFirsts` block — see
 
 ## Build fails: could not resolve `fr.hopcast:sdk-hopcast-android`
 
-The bundled Maven repo lives inside the plugin (`android/repo/`) and is injected
-into all projects by the plugin's `build.gradle`. If resolution still fails,
-ensure your app's `settings.gradle` does **not** force
-`RepositoriesMode.FAIL_ON_PROJECT_REPOS` (Flutter's default template does not).
+Since 0.6.0 the SDK comes from the public Maven repository
+`https://raw.githubusercontent.com/Hopcast/hopcast-sdk-android/main/maven`,
+injected into all projects by the plugin's `build.gradle` (0.4.x bundled it in
+`android/repo/`). Check network access to `raw.githubusercontent.com`. If
+resolution still fails, ensure your app's `settings.gradle` does **not** force
+`RepositoriesMode.FAIL_ON_PROJECT_REPOS` (Flutter's default template does not),
+or declare the repository in `dependencyResolutionManagement` yourself.
+Testing a locally built native SDK: build with `HOPCAST_MAVEN_LOCAL=1` after
+`publishToMavenLocal` in the Android SDK repo.
 
 ## iOS: "requires a higher minimum iOS deployment version"
 
@@ -50,21 +81,21 @@ Set `platform :ios, '15.0'` in `ios/Podfile` (and bump the Runner deployment
 target to ≥ 15.0), then `pod install` — see
 [integration.md §3.1](integration.md#31-deployment-target).
 
-## Transfers are extremely slow
+## Large files are slow, wait, or fail
 
-- **Wi-Fi is off.** The transport fell back to Bluetooth Classic. Enable Wi-Fi on
-  both devices; ideally the same network.
-- **A previous connection is pinning the high-speed Wi-Fi data-path.** The SDK
-  auto-disconnects after each transfer to avoid this; if you send in a tight loop,
-  serialise sends.
-- **Android 13+ without `NEARBY_WIFI_DEVICES`.** The transfer can't rise to Wi-Fi.
-- **Android: mobile hotspot on.** With the Wi-Fi hotspot (tethering) enabled on
-  either device, Android does not let Nearby create the Wi-Fi Direct / Aware
-  link: transfers work but stay on Bluetooth. OS limitation — ask users to turn
-  the hotspot off for large transfers.
-- **Android: every send to the same peer is slow to start.** Each new connection
-  pays the Wi-Fi upgrade (up to ~15 s across different Wi-Fi networks). Build
-  with `autoDisconnectAfterTransfer: false` to keep the link between sends.
+- **Above the Bluetooth cap, same platform.** The send waits for Wi-Fi
+  (`outgoingPendingPayloads` on the sender, `pendingPayloads` on the receiver).
+  An iPhone receiver in the background fetches it in a ~25 s window or when it
+  returns to the foreground; after 10 min: `connectionTimeout`.
+- **`transferFailed(tooLargeForBluetooth)` after the start.** The recipient
+  could not bring Wi-Fi up (Wi-Fi off on Android, Wi-Fi lost). Ask the user to
+  turn Wi-Fi on, or shrink the file under the cap.
+- **Files under the cap are slow.** That is Bluetooth: 256 KiB take 7–20 s.
+  Lower the payload, or keep large media for same-platform peers.
+- **Android: mobile hotspot on.** Wi-Fi Direct may be unavailable while the
+  Wi-Fi hotspot is on.
+- **Android 13+ without `NEARBY_WIFI_DEVICES`.** Wi-Fi Direct / Aware cannot
+  come up: check `missingPermissions()`.
 
 ## Android release build: transfers never complete / crash in R8 builds
 
@@ -78,15 +109,33 @@ any Hopcast-specific rule you added as a workaround — none is needed.
 - The invitation was never accepted. With the MANUAL policy nothing is received
   until `acceptTransfer`. Check your invitation handler runs (listen to
   `transferEvents` before sharing).
-- The sender never connected (iOS `invite → established` timed out). Move the
-  devices closer and retry.
+- The payload waits for Wi-Fi (`pendingPayloads`): the invitation arrives once
+  the Wi-Fi channel opens. On iOS, a notice received while Dart did not listen
+  (background relaunch) is replayed to the first listener.
 - Look for a `bulkFinished` outcome with `status: FAILED` and inspect its `reason`.
 
-## Nothing sent — `sendFiles` returned `null`
+## Nothing sent — `trySendFiles` refused
 
-`null` means the inputs were invalid: no **readable, non-empty** file, or no
-recipient. Verify the paths exist and `endpointIds` is non-empty and freshly
-resolved.
+The refusal reason tells why; nothing was created and no event follows:
+
+- `notReady` — not built / not provisioned / released.
+- `sourceUnreadable` — no readable file at the given paths.
+- `notReady` also while `integrationError()` is set.
+- `noConnectedRecipient` — no recipient connected (re-resolve `endpointId`s from
+  the latest `peers` snapshot).
+- `tooLargeForBluetooth` — a recipient is reachable over Bluetooth only, no
+  Wi-Fi can come up with it (`canUpgradeToWifi == false`: iPhone ↔ Android,
+  Wi-Fi off, Android API < 29) and the total size exceeds
+  `peerInfo().maxFileBytes`. Shrink the payload under the cap (padding
+  included) or send to the other recipients only.
+
+## Nothing sent — `sendFiles` returned `null` (deprecated API)
+
+`null` means the inputs were invalid (no **readable, non-empty** file, no
+recipient) or the SDK is not ready. Verify the paths exist and `endpointIds` is
+non-empty and freshly resolved. Too large for Bluetooth is not `null`: an
+id is returned, then `transferFailed(tooLargeForBluetooth)` per
+recipient.
 
 ## Online mode: never `cloudReady`
 

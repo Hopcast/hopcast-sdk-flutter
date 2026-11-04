@@ -31,6 +31,10 @@ class HopcastPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
         const val TRANSFERS = "hopcast/transfers"
         const val ONLINE = "hopcast/online"
         const val HANDOFFS = "hopcast/handoffs"
+        const val PEERS = "hopcast/peers"
+        const val APP_BYTES = "hopcast/appBytes"
+        const val PENDING_PAYLOADS = "hopcast/pendingPayloads"
+        const val OUTGOING_PENDING_PAYLOADS = "hopcast/outgoingPendingPayloads"
         const val PERMISSION_REQUEST_CODE = 4731
         const val DEFAULT_DEVICE_ID = "HopcastDevice"
     }
@@ -41,6 +45,10 @@ class HopcastPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
     private lateinit var transfersChannel: EventChannel
     private lateinit var onlineChannel: EventChannel
     private lateinit var handoffsChannel: EventChannel
+    private lateinit var peersChannel: EventChannel
+    private lateinit var appBytesChannel: EventChannel
+    private lateinit var pendingPayloadsChannel: EventChannel
+    private lateinit var outgoingPendingPayloadsChannel: EventChannel
 
     private var activity: Activity? = null
     private var activityBinding: ActivityPluginBinding? = null
@@ -102,6 +110,26 @@ class HopcastPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
                 HopcastBridge.setHandoffsSink(null)
             }
         })
+
+        // 0.6.0
+        peersChannel = sinkChannel(binding, PEERS, HopcastBridge::setPeersSink)
+        appBytesChannel = sinkChannel(binding, APP_BYTES, HopcastBridge::setAppBytesSink)
+        pendingPayloadsChannel = sinkChannel(binding, PENDING_PAYLOADS, HopcastBridge::setPendingPayloadsSink)
+        // 0.6.0-rc2
+        outgoingPendingPayloadsChannel =
+            sinkChannel(binding, OUTGOING_PENDING_PAYLOADS, HopcastBridge::setOutgoingPendingPayloadsSink)
+    }
+
+    /** EventChannel whose sink is handed to [attach] on listen and cleared on cancel. */
+    private fun sinkChannel(
+        binding: FlutterPlugin.FlutterPluginBinding,
+        name: String,
+        attach: (EventChannel.EventSink?) -> Unit,
+    ): EventChannel = EventChannel(binding.binaryMessenger, name).also {
+        it.setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) = attach(events)
+            override fun onCancel(arguments: Any?) = attach(null)
+        })
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -110,6 +138,10 @@ class HopcastPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
         transfersChannel.setStreamHandler(null)
         onlineChannel.setStreamHandler(null)
         handoffsChannel.setStreamHandler(null)
+        peersChannel.setStreamHandler(null)
+        appBytesChannel.setStreamHandler(null)
+        pendingPayloadsChannel.setStreamHandler(null)
+        outgoingPendingPayloadsChannel.setStreamHandler(null)
     }
 
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
@@ -155,7 +187,8 @@ class HopcastPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
                         runAsService = m["runAsService"] as? Boolean ?: false,
                     )
                 }
-                // Default true: unchanged behaviour (link dropped after every send).
+                // Default true: unchanged behaviour (link dropped after every send; deprecated
+                // NEARBY migration transport only).
                 val autoDisconnect = call.argument<Boolean>("autoDisconnectAfterTransfer") ?: true
                 HopcastBridge.build(
                     deviceId,
@@ -163,12 +196,23 @@ class HopcastPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
                     mode,
                     onlineConfig,
                     autoDisconnect,
+                    call.argument<String>("offlineTransport"),
+                    call.argument<Int>("bluetoothMaxFileBytes"),
+                    // "backgroundWifiUpgrade" is iOS-only and deliberately ignored here.
+                    call.argument<Boolean>("keepSharingInBackground") ?: false,
                     appContext,
                     act as? LifecycleOwner,
                     File(appContext.filesDir, "hopcast_inbox"),
                 )
-                result.success(true)
+                // {integrationError: {...}} when a requirement is missing (engine not started).
+                val answer = HashMap<String, Any?>()
+                HopcastBridge.integrationErrorMap()?.let { answer["integrationError"] = it }
+                result.success(answer)
             }
+            "integrationError" -> result.success(HopcastBridge.integrationErrorMap())
+            "getMissingPermissions" -> result.success(
+                if (HopcastBridge.isBuilt()) HopcastBridge.getMissingPermissions() else missingFromRequired(appContext),
+            )
             "provision" -> {
                 val sdkKey = call.argument<String>("sdkKey")
                 val userId = call.argument<String>("userId")
@@ -238,6 +282,32 @@ class HopcastPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
                 val metadata = call.argument<String>("metadata")?.toByteArray(Charsets.UTF_8)
                 result.success(HopcastBridge.sendFiles(endpointIds, filePaths, metadata))
             }
+            "trySendFiles" -> {
+                val endpointIds = call.argument<List<String>>("endpointIds") ?: emptyList()
+                val filePaths = call.argument<List<String>>("filePaths") ?: emptyList()
+                val metadata = call.argument<String>("metadata")?.toByteArray(Charsets.UTF_8)
+                val disconnect = call.argument<Boolean>("disconnectAfterTransfer")
+                result.success(HopcastBridge.trySendFiles(endpointIds, filePaths, metadata, disconnect))
+            }
+            "cancelTransfer" -> {
+                call.argument<String>("transferId")?.let { HopcastBridge.cancelTransfer(it) }
+                result.success(null)
+            }
+            "sendBytes" -> {
+                val endpointIds = call.argument<List<String>>("endpointIds") ?: emptyList()
+                val bytes = call.argument<ByteArray>("bytes") ?: ByteArray(0)
+                result.success(HopcastBridge.sendBytes(endpointIds, bytes))
+            }
+            "peerInfo" -> {
+                val id = call.argument<String>("endpointId")
+                result.success(id?.let { HopcastBridge.peerInfo(it) })
+            }
+            "connectedPeers" -> result.success(HopcastBridge.connectedPeers())
+            "inviteNeighbors" -> {
+                HopcastBridge.inviteNeighbors(call.argument<List<String>>("endpointIds") ?: emptyList())
+                result.success(null)
+            }
+            "getOfflineTransport" -> result.success(HopcastBridge.offlineTransportWire())
             "acceptTransfer" -> {
                 val id = call.argument<String>("transferId")
                 if (id != null) HopcastBridge.acceptTransfer(id)
@@ -263,15 +333,19 @@ class HopcastPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
         else -> mapOf("kind" to "unknown")
     }
 
+    /** Before build(): required runtime permissions not granted yet. */
+    private fun missingFromRequired(context: Context): List<String> =
+        HopcastBridge.getRequiredPermissions().filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
+
     private fun requestPermissions(result: MethodChannel.Result) {
         val act = activity
         if (act == null) {
             result.error("NO_ACTIVITY", "No activity available to request permissions", null)
             return
         }
-        val missing = HopcastBridge.getRequiredPermissions().filter {
-            ContextCompat.checkSelfPermission(act, it) != PackageManager.PERMISSION_GRANTED
-        }
+        val missing = if (HopcastBridge.isBuilt()) HopcastBridge.getMissingPermissions() else missingFromRequired(act)
         if (missing.isEmpty()) {
             result.success(true)
             return

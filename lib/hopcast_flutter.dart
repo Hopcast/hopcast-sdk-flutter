@@ -5,8 +5,8 @@
 /// requires a **one-time online enrollment** ([HopcastFlutter.provision]) that
 /// registers the device against the Hopcast backend; exchange reports are then
 /// queued locally and uploaded opportunistically when connectivity returns. The
-/// proprietary core ships as a hardened binary bundled with this package (an
-/// Android AAR and an iOS XCFramework); this Dart layer is only a thin, typed
+/// proprietary core ships as hardened binaries (an Android AAR resolved from
+/// Maven, an iOS XCFramework vendored in this package); this Dart layer is only a thin, typed
 /// facade over the platform channels.
 ///
 /// See [HopcastFlutter] for the public API.
@@ -17,20 +17,41 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 
 import 'src/hopcast_identity_exception.dart';
+import 'src/hopcast_integration.dart';
 import 'src/hopcast_neighbor.dart';
+import 'src/hopcast_offline_transport.dart';
 import 'src/hopcast_online.dart';
+import 'src/hopcast_peer.dart';
+import 'src/hopcast_send.dart';
 import 'src/hopcast_transfer_event.dart';
 import 'src/hopcast_transfer_handoff.dart';
 
 export 'src/hopcast_identity_exception.dart';
+export 'src/hopcast_integration.dart';
 export 'src/hopcast_neighbor.dart';
+export 'src/hopcast_offline_transport.dart';
 export 'src/hopcast_online.dart';
+export 'src/hopcast_peer.dart';
+export 'src/hopcast_send.dart';
 export 'src/hopcast_transfer_event.dart';
 export 'src/hopcast_transfer_handoff.dart';
 
-/// Default Bonjour / Nearby service id. **Override it** with a value unique to
-/// your app (see [HopcastFlutter.build]) — on iOS it must match the
-/// `NSBonjourServices` entries in your `Info.plist`.
+/// Version of this package.
+const String kHopcastFlutterVersion = '0.6.0';
+
+/// Default Bluetooth file cap of the native SDKs (256 KiB, sum of the files
+/// of one send). See [HopcastFlutter.build] `bluetoothMaxFileBytes`.
+const int kHopcastDefaultBluetoothMaxFileBytes = 262144;
+
+/// Upper bound accepted by the native SDKs for `bluetoothMaxFileBytes` (2 MiB).
+const int kHopcastMaxBluetoothMaxFileBytes = 2097152;
+
+/// Largest payload accepted by [HopcastFlutter.sendBytes].
+const int kHopcastMaxAppBytes = 24000;
+
+/// Default discovery service id. **Override it** with a value unique to your
+/// app (see [HopcastFlutter.build]) — on iOS `_<serviceId>._tcp` must be listed
+/// in `NSBonjourServices` in your `Info.plist`.
 const String kHopcastDefaultServiceId = 'hopcast';
 
 /// Thin, typed Dart facade over the native Hopcast SDK (Android + iOS).
@@ -43,16 +64,34 @@ const String kHopcastDefaultServiceId = 'hopcast';
 /// * `EventChannel("hopcast/transfers")` — typed transfer lifecycle events
 /// * `EventChannel("hopcast/online")` — online-mode events (cloud session…)
 /// * `EventChannel("hopcast/handoffs")` — orchestrated transfer handoffs
+/// * `EventChannel("hopcast/peers")` — neighbour snapshots with capabilities
+/// * `EventChannel("hopcast/appBytes")` — small app messages ([sendBytes])
+/// * `EventChannel("hopcast/pendingPayloads")` — Bluetooth wake notices
+/// * `EventChannel("hopcast/outgoingPendingPayloads")` — sends waiting for Wi-Fi
 ///
-/// The same Dart API drives both platforms. There is **no cross-platform
-/// interop**: Android talks to Android, iOS talks to iOS (different transports).
+/// The same Dart API drives both platforms, in **one automatic mode**: the
+/// SDK uses Bluetooth LE for discovery, wake-up, messages and small files and
+/// switches silently to peer-to-peer Wi-Fi for large files between phones of
+/// the same platform. There is no transport to choose. **Android ↔ iPhone**
+/// exchanges use Bluetooth only: files are limited to the Bluetooth cap
+/// (256 KiB by default, see [HopcastPeerInfo.maxFileBytes]).
+///
+/// **The SDK imposes its requirements**: [build] checks the `Info.plist`
+/// (iOS) or the merged manifest and API level (Android); if anything is
+/// missing the engine does not start and [integrationError] names every
+/// missing item ([buildOrThrow] throws it).
+///
+/// **The SDK proposes, the app decides**: the plugin exposes what each peer
+/// can do ([peers], [peerInfo]) and reports precise outcomes
+/// ([trySendFiles] refusals, typed [HopcastTransferErrorReason]s); compressing
+/// under the Bluetooth cap, waiting for Wi-Fi, cancelling are app decisions.
 ///
 /// Typical lifecycle:
 ///
 /// ```dart
 /// final hopcast = HopcastFlutter.instance;
-/// await hopcast.requestPermissions();
-/// await hopcast.build(deviceId: 'My-Phone', serviceId: 'myapp');
+/// await hopcast.buildOrThrow(deviceId: 'My-Phone', serviceId: 'myapp');
+/// await hopcast.requestPermissions(); // Android runtime permissions
 /// if (!await hopcast.isProvisioned()) {
 ///   // One-time, requires connectivity — typically right after your app login.
 ///   await hopcast.provision(sdkKey: 'pk_live_YOUR_KEY', userId: user.id);
@@ -64,7 +103,7 @@ const String kHopcastDefaultServiceId = 'hopcast';
 /// ```
 ///
 /// Until [provision] has succeeded once on the device, the SDK is **inert**:
-/// every D2D call ([startSharing], [sendFiles], [acceptTransfer]…) is a native
+/// every D2D call ([startSharing], [trySendFiles], [acceptTransfer]…) is a native
 /// no-op that only logs a warning.
 class HopcastFlutter {
   HopcastFlutter._();
@@ -78,9 +117,18 @@ class HopcastFlutter {
   static const EventChannel _transfersChannel =
       EventChannel('hopcast/transfers');
   static const EventChannel _onlineChannel = EventChannel('hopcast/online');
-  static const EventChannel _handoffsChannel =
-      EventChannel('hopcast/handoffs');
+  static const EventChannel _handoffsChannel = EventChannel('hopcast/handoffs');
+  static const EventChannel _peersChannel = EventChannel('hopcast/peers');
+  static const EventChannel _appBytesChannel = EventChannel('hopcast/appBytes');
+  static const EventChannel _pendingPayloadsChannel =
+      EventChannel('hopcast/pendingPayloads');
+  static const EventChannel _outgoingPendingPayloadsChannel =
+      EventChannel('hopcast/outgoingPendingPayloads');
 
+  Stream<List<HopcastPeer>>? _peers;
+  Stream<HopcastAppBytes>? _appBytes;
+  Stream<HopcastPendingPayload>? _pendingPayloads;
+  Stream<HopcastOutgoingPendingPayload>? _outgoingPendingPayloads;
   Stream<List<HopcastNeighbor>>? _neighbors;
   Stream<Map<dynamic, dynamic>>? _transfers;
   Stream<HopcastOnlineEvent>? _online;
@@ -92,19 +140,73 @@ class HopcastFlutter {
   /// is in range). The local device is excluded and entries are de-duplicated by
   /// `endpointId`. A late subscriber immediately receives the last known snapshot.
   Stream<List<HopcastNeighbor>> get neighbors {
-    return _neighbors ??= _neighborsChannel
-        .receiveBroadcastStream()
-        .map((event) => ((event as List?) ?? const [])
+    return _neighbors ??= _neighborsChannel.receiveBroadcastStream().map(
+        (event) => ((event as List?) ?? const [])
             .whereType<Map>()
             .map((e) => HopcastNeighbor.fromMap(e))
             .toList(growable: false));
+  }
+
+  /// Stream of the nearby devices **with their current capabilities**
+  /// (platform, links, Wi-Fi technologies, [HopcastPeerInfo.maxFileBytes],
+  /// foreground state). Since 0.6.0.
+  ///
+  /// Same semantics as [neighbors] (full snapshot on every change, self
+  /// excluded, de-duplicated, last snapshot replayed to a late subscriber),
+  /// plus a new snapshot whenever a peer's links or limits change (native
+  /// `PeerLinksListener`). [HopcastPeer.info] is `null` before the peer's
+  /// first Bluetooth HELLO, or with a deprecated migration transport. Show
+  /// [HopcastPeer.label] (the peer's alias in online / hybrid modes).
+  Stream<List<HopcastPeer>> get peers {
+    return _peers ??= _peersChannel.receiveBroadcastStream().map((event) =>
+        ((event as List?) ?? const [])
+            .whereType<Map>()
+            .map((e) => HopcastPeer.fromMap(e))
+            .toList(growable: false));
+  }
+
+  /// Small application messages received from peers (sent with [sendBytes],
+  /// ≤ 24 000 bytes). Since 0.6.0. No invitation, no transfer id, no
+  /// transfer event.
+  Stream<HopcastAppBytes> get appBytes {
+    return _appBytes ??= _appBytesChannel
+        .receiveBroadcastStream()
+        .where((e) => e is Map)
+        .map((e) => HopcastAppBytes.fromMap(e as Map));
+  }
+
+  /// "A large payload waits for you" notices (Bluetooth wake), once per
+  /// transfer id; the regular `invitation` with the same transfer id follows
+  /// over Wi-Fi. Post a local notification here if your app wants one.
+  /// Since 0.6.0.
+  ///
+  /// iOS: notices that arrive before Dart listens (e.g. a background
+  /// relaunch by Bluetooth, see `doc/lifecycle.md`) are kept natively (up to
+  /// 32) and replayed to the first listener.
+  Stream<HopcastPendingPayload> get pendingPayloads {
+    return _pendingPayloads ??= _pendingPayloadsChannel
+        .receiveBroadcastStream()
+        .where((e) => e is Map)
+        .map((e) => HopcastPendingPayload.fromMap(e as Map));
+  }
+
+  /// Sender side: "this send waits for Wi-Fi with that recipient" (the
+  /// payload is above the Bluetooth cap and [HopcastPeerInfo.canUpgradeToWifi]
+  /// is `true`). Show "waiting for Wi-Fi"; the outcome follows on
+  /// [transferEvents]. Since 0.6.0. See [HopcastOutgoingPendingPayload].
+  Stream<HopcastOutgoingPendingPayload> get outgoingPendingPayloads {
+    return _outgoingPendingPayloads ??= _outgoingPendingPayloadsChannel
+        .receiveBroadcastStream()
+        .where((e) => e is Map)
+        .map((e) => HopcastOutgoingPendingPayload.fromMap(e as Map));
   }
 
   /// Raw stream of transfer lifecycle events, as delivered by the native bridge.
   ///
   /// Each event is a `Map` with a `type` key (`invitation`, `bulkStarted`,
   /// `transferProgress`, `fileProgress`, `fileCompleted`, `fileFailed`,
-  /// `transferFailed`, `bulkFinished`) plus type-specific fields. This is the
+  /// `transferFailed`, `stateChanged`, `bulkFinished`) plus type-specific
+  /// fields. This is the
   /// exact wire contract; prefer [transferEvents] for a typed view.
   Stream<Map<dynamic, dynamic>> get transfers {
     return _transfers ??= _transfersChannel
@@ -130,7 +232,7 @@ class HopcastFlutter {
 
   /// Typed summaries emitted at the end of every **orchestrated** transfer
   /// (driven by a backend instruction — `instructionId` is always set).
-  /// User-triggered ([sendFiles]) transfers are not reported here: follow them
+  /// User-triggered ([trySendFiles]) transfers are not reported here: follow them
   /// through [transferEvents].
   Stream<HopcastTransferHandoff> get transferHandoffs {
     return _handoffs ??= _handoffsChannel
@@ -143,39 +245,202 @@ class HopcastFlutter {
   /// process; a second call is a no-op until [release] (configuration changes
   /// are then ignored).
   ///
+  /// **Integration requirements are checked here.** If the app misses one
+  /// (iOS: `NSBluetoothAlwaysUsageDescription`, `NSLocalNetworkUsageDescription`,
+  /// `UIBackgroundModes` `bluetooth-central` + `bluetooth-peripheral`,
+  /// `NSBonjourServices` `_<serviceId>._tcp`; Android: API level ≥ 26, the
+  /// SDK's manifest permissions, a `connectedDevice` foreground service), the
+  /// device-to-device engine does **not** start and [integrationError] names
+  /// every missing item. `build` itself does not throw for that: use
+  /// [buildOrThrow] to get a [HopcastIntegrationException].
+  ///
   /// * [deviceId] — the name advertised to peers; must be unique per device.
   ///   In [HopcastMode.onlineOnly] / [HopcastMode.hybrid] the SDK advertises
-  ///   its backend [deviceUuid] instead (instructions address peers by it).
+  ///   its backend [deviceUuid] instead and carries [deviceId] as the peer's
+  ///   [HopcastPeerInfo.alias].
   /// * [serviceId] — the discovery namespace. Only devices built with the **same**
-  ///   `serviceId` see each other. On iOS it must match the `NSBonjourServices`
-  ///   entries (`_<serviceId>._tcp` / `_<serviceId>._udp`) in your `Info.plist`.
+  ///   `serviceId` see each other. On iOS `_<serviceId>._tcp` must be listed in
+  ///   `NSBonjourServices` (normalized: lowercase letters, digits and `-`, at
+  ///   most 15 characters).
   /// * [mode] — operating mode, [HopcastMode.offlineOnly] by default.
   /// * [onlineConfig] — required for [HopcastMode.onlineOnly] /
   ///   [HopcastMode.hybrid] (a default [HopcastOnlineConfig] is used if omitted).
-  /// * [autoDisconnectAfterTransfer] — **Android only.** `true` (default,
-  ///   unchanged behaviour) drops the device-to-device link after every
-  ///   [sendFiles], so the next transfer — possibly to another device — starts
-  ///   from a fresh link. `false` keeps the link open across sends: consecutive
-  ///   [sendFiles] to the same peer skip the connection + Wi-Fi upgrade (up to
-  ///   ~15 s between devices on different Wi-Fi networks). The link is then
-  ///   freed when you send to another peer or call [stopSharing]. Ignored on
-  ///   iOS, where the MultipeerConnectivity session already stays open until
-  ///   [stopSharing] / [release].
+  /// * [autoDisconnectAfterTransfer] — **Android only**, effective with the
+  ///   deprecated `androidNearby` migration transport: `true` (default) drops
+  ///   the link after every send, `false` keeps it across sends. The automatic
+  ///   mode keeps its Bluetooth links. Ignored on iOS.
+  /// * [bluetoothMaxFileBytes] — since 0.6.0. Largest total size of one send
+  ///   over Bluetooth, sent or accepted (default 262 144 = 256 KiB, accepted
+  ///   range 0…2 097 152; `0` = never send files over Bluetooth). The
+  ///   effective cap with a peer is the smaller of both sides
+  ///   ([HopcastPeerInfo.maxFileBytes]).
+  /// * [backgroundWifiUpgrade] — since 0.6.0, **iOS only**: on a Bluetooth
+  ///   wake for a large payload, try to fetch it over Wi-Fi in a ~25 s
+  ///   background window (native default `true`). Ignored on Android.
+  /// * [keepSharingInBackground] — since 0.6.0, **Android only**: `false`
+  ///   (default) stops advertising + discovery when the app goes to the
+  ///   background; `true` keeps them running (start a `connectedDevice`
+  ///   foreground service, see `doc/integration.md`). Ignored on iOS
+  ///   (CoreBluetooth background modes come from `Info.plist`).
+  /// * [offlineTransport] — **deprecated** (since 0.6.0). The SDK chooses
+  ///   the links itself; leave it `null`. Kept only as a migration escape
+  ///   hatch during a mixed-version rollout (`androidNearby` to reach Android
+  ///   phones on plugin 0.4.x, `iosNetworkAndMultipeer` / `iosMultipeer` to
+  ///   reach iPhones on plugin 0.4.x); these values give up Bluetooth. See
+  ///   `doc/integration.md` § Migration.
+  ///
+  /// iOS: the configuration of the last successful build is also kept
+  /// natively, so the plugin can rebuild the SDK by itself in
+  /// `didFinishLaunching` when iOS relaunches the app in the background for a
+  /// Bluetooth event (see `doc/lifecycle.md`). [release] forgets it.
+  ///
+  /// Throws an [ArgumentError] when [bluetoothMaxFileBytes] is out of range.
   Future<void> build({
     required String deviceId,
     String serviceId = kHopcastDefaultServiceId,
     HopcastMode mode = HopcastMode.offlineOnly,
     HopcastOnlineConfig? onlineConfig,
     bool autoDisconnectAfterTransfer = true,
-  }) =>
-      _methods.invokeMethod('build', {
-        'deviceId': deviceId,
-        'serviceId': serviceId,
-        'mode': mode.wire,
-        'autoDisconnectAfterTransfer': autoDisconnectAfterTransfer,
-        if (mode != HopcastMode.offlineOnly)
-          'onlineConfig': (onlineConfig ?? const HopcastOnlineConfig()).toMap(),
-      });
+    @Deprecated('The SDK chooses Bluetooth / Wi-Fi itself. Migration escape '
+        'hatch only (mixed rollout with plugin 0.4.x phones); see the '
+        'migration notes.')
+    HopcastOfflineTransport? offlineTransport,
+    int? bluetoothMaxFileBytes,
+    bool? backgroundWifiUpgrade,
+    bool keepSharingInBackground = false,
+  }) async {
+    await _build(
+      deviceId: deviceId,
+      serviceId: serviceId,
+      mode: mode,
+      onlineConfig: onlineConfig,
+      autoDisconnectAfterTransfer: autoDisconnectAfterTransfer,
+      offlineTransport: offlineTransport,
+      bluetoothMaxFileBytes: bluetoothMaxFileBytes,
+      backgroundWifiUpgrade: backgroundWifiUpgrade,
+      keepSharingInBackground: keepSharingInBackground,
+    );
+  }
+
+  /// Same as [build], then throws a [HopcastIntegrationException] naming every
+  /// missing integration requirement, if any (the native `buildOrThrow`).
+  /// Since 0.6.0.
+  ///
+  /// ```dart
+  /// try {
+  ///   await hopcast.buildOrThrow(deviceId: name, serviceId: 'myapp');
+  /// } on HopcastIntegrationException catch (e) {
+  ///   // A build / configuration problem, never a user choice: fail loudly.
+  ///   debugPrint('Hopcast integration incomplete: ${e.missing}');
+  /// }
+  /// ```
+  Future<void> buildOrThrow({
+    required String deviceId,
+    String serviceId = kHopcastDefaultServiceId,
+    HopcastMode mode = HopcastMode.offlineOnly,
+    HopcastOnlineConfig? onlineConfig,
+    bool autoDisconnectAfterTransfer = true,
+    @Deprecated('The SDK chooses Bluetooth / Wi-Fi itself. Migration escape '
+        'hatch only (mixed rollout with plugin 0.4.x phones); see the '
+        'migration notes.')
+    HopcastOfflineTransport? offlineTransport,
+    int? bluetoothMaxFileBytes,
+    bool? backgroundWifiUpgrade,
+    bool keepSharingInBackground = false,
+  }) async {
+    final error = await _build(
+      deviceId: deviceId,
+      serviceId: serviceId,
+      mode: mode,
+      onlineConfig: onlineConfig,
+      autoDisconnectAfterTransfer: autoDisconnectAfterTransfer,
+      offlineTransport: offlineTransport,
+      bluetoothMaxFileBytes: bluetoothMaxFileBytes,
+      backgroundWifiUpgrade: backgroundWifiUpgrade,
+      keepSharingInBackground: keepSharingInBackground,
+    );
+    if (error != null) throw error;
+  }
+
+  Future<HopcastIntegrationException?> _build({
+    required String deviceId,
+    required String serviceId,
+    required HopcastMode mode,
+    required HopcastOnlineConfig? onlineConfig,
+    required bool autoDisconnectAfterTransfer,
+    required HopcastOfflineTransport? offlineTransport,
+    required int? bluetoothMaxFileBytes,
+    required bool? backgroundWifiUpgrade,
+    required bool keepSharingInBackground,
+  }) async {
+    if (bluetoothMaxFileBytes != null &&
+        (bluetoothMaxFileBytes < 0 ||
+            bluetoothMaxFileBytes > kHopcastMaxBluetoothMaxFileBytes)) {
+      throw ArgumentError.value(bluetoothMaxFileBytes, 'bluetoothMaxFileBytes',
+          'must be within 0…$kHopcastMaxBluetoothMaxFileBytes');
+    }
+    final r = await _methods.invokeMethod<Object?>('build', {
+      'deviceId': deviceId,
+      'serviceId': serviceId,
+      'mode': mode.wire,
+      'autoDisconnectAfterTransfer': autoDisconnectAfterTransfer,
+      if (mode != HopcastMode.offlineOnly)
+        'onlineConfig': (onlineConfig ?? const HopcastOnlineConfig()).toMap(),
+      if (offlineTransport != null) 'offlineTransport': offlineTransport.wire,
+      if (bluetoothMaxFileBytes != null)
+        'bluetoothMaxFileBytes': bluetoothMaxFileBytes,
+      if (backgroundWifiUpgrade != null)
+        'backgroundWifiUpgrade': backgroundWifiUpgrade,
+      'keepSharingInBackground': keepSharingInBackground,
+    });
+    // Native answer: `{integrationError: {missing, message}}` or `{}`.
+    final e = r is Map ? r['integrationError'] : null;
+    return e is Map ? HopcastIntegrationException.fromMap(e) : null;
+  }
+
+  /// The integration requirements the app misses, as found by the last
+  /// [build], or `null` when the integration is complete (or before [build] /
+  /// after [release]). While it is set the engine does not exist:
+  /// [startSharing] / [enableOnlineMode] do nothing and [trySendFiles] returns
+  /// `refused(notReady)`. Fix `Info.plist` / `AndroidManifest.xml` and
+  /// relaunch. Since 0.6.0.
+  Future<HopcastIntegrationException?> integrationError() async {
+    final m =
+        await _methods.invokeMethod<Map<dynamic, dynamic>>('integrationError');
+    return m == null ? null : HopcastIntegrationException.fromMap(m);
+  }
+
+  /// The links actually in use — diagnostics only:
+  /// [HopcastOfflineTransport.bluetoothAndWifi] is the automatic mode;
+  /// another value means a deprecated migration transport was passed to
+  /// [build]. `null` before [build] / after [release]. Since 0.6.0.
+  Future<HopcastOfflineTransport?> offlineTransport() async =>
+      HopcastOfflineTransport.parse(
+          await _methods.invokeMethod<String>('getOfflineTransport'));
+
+  /// Capabilities of a neighbor **right now** (links, Wi-Fi technologies,
+  /// [HopcastPeerInfo.maxFileBytes], [HopcastPeerInfo.canUpgradeToWifi],
+  /// platform, foreground, alias), or `null` when the peer is unknown.
+  /// Since 0.6.0.
+  ///
+  /// Read it before sending media to decide: above `maxFileBytes`, a peer with
+  /// `canUpgradeToWifi` makes the send wait for Wi-Fi, a peer without it
+  /// (iPhone ↔ Android) refuses it — recompress under the cap.
+  /// [trySendFiles] gives the same answer as a typed refusal.
+  Future<HopcastPeerInfo?> peerInfo(String endpointId) async {
+    final m = await _methods.invokeMethod<Map<dynamic, dynamic>>(
+        'peerInfo', {'endpointId': endpointId});
+    return m == null ? null : HopcastPeerInfo.fromMap(m);
+  }
+
+  /// Neighbors with an established link right now (snapshot). Since 0.6.0.
+  Future<List<HopcastNeighbor>> connectedPeers() async {
+    final list = await _methods.invokeMethod<List<dynamic>>('connectedPeers');
+    return (list ?? const [])
+        .whereType<Map>()
+        .map(HopcastNeighbor.fromMap)
+        .toList(growable: false);
+  }
 
   /// One-time device enrollment against the Hopcast backend. Call **after**
   /// [build], while the device is online — typically right after the first
@@ -282,7 +547,7 @@ class HopcastFlutter {
   /// `needId` (for [cancelNeed]), or `null` when unprovisioned / no online
   /// subsystem.
   ///
-  /// Avoid filing a need while one of your own [sendFiles] is still running
+  /// Avoid filing a need while one of your own sends is still running
   /// (wait for its `bulkFinished` on [transferEvents]): the orchestrated
   /// delivery would compete with it for the single device-to-device link.
   Future<String?> declareNeed({
@@ -311,33 +576,45 @@ class HopcastFlutter {
   Future<void> handleFcmToken(String token) =>
       _methods.invokeMethod('handleFcmToken', {'token': token});
 
-  /// The runtime permissions the SDK needs on this device / API level.
-  ///
-  /// On iOS this returns an empty list (permissions are prompted lazily by the
-  /// system on first Bonjour discovery).
+  /// The permissions the SDK needs on this device / API level: Android
+  /// runtime permissions; on iOS the `Info.plist` keys it requires (iOS
+  /// prompts by itself on first use, there is nothing to request).
   Future<List<String>> getRequiredPermissions() async {
     final list =
         await _methods.invokeMethod<List<dynamic>>('getRequiredPermissions');
     return (list ?? const []).cast<String>();
   }
 
-  /// Requests any missing runtime permissions; resolves `true` once all are
-  /// granted. On iOS this is best-effort `true` (the "Local Network" prompt is
-  /// shown by the system on first discovery).
+  /// Android runtime permissions the **user** has not granted yet (native
+  /// `getMissingPermissions()`); empty = all granted. This is not an
+  /// integration error: the engine is built, but Bluetooth and Wi-Fi stay
+  /// silent until they are granted. Request them ([requestPermissions])
+  /// before [startSharing]. Always empty on iOS (the system prompts for
+  /// Bluetooth and Local Network on first use). Since 0.6.0.
+  Future<List<String>> missingPermissions() async {
+    final list =
+        await _methods.invokeMethod<List<dynamic>>('getMissingPermissions');
+    return (list ?? const []).cast<String>();
+  }
+
+  /// Requests the [missingPermissions] (Android); resolves `true` once all
+  /// are granted. On iOS this is best-effort `true` (the Bluetooth and Local
+  /// Network prompts are shown by the system on first use).
   Future<bool> requestPermissions() async =>
       await _methods.invokeMethod<bool>('requestPermissions') ?? false;
 
   /// Starts advertising + discovery (continuous while running) — the offline
   /// subsystem toggle (native `startSharing` / `enableOfflineMode`). Native
-  /// no-op in [HopcastMode.onlineOnly].
+  /// no-op in [HopcastMode.onlineOnly], while unprovisioned, and while
+  /// [integrationError] is set.
   Future<void> startSharing() => _methods.invokeMethod('startSharing');
 
   /// Stops advertising + discovery and tears down connections.
   Future<void> stopSharing() => _methods.invokeMethod('stopSharing');
 
-  /// Whether Wi-Fi is on. Wi-Fi is required for a fast transfer; with it off the
-  /// transport falls back to (much slower) Bluetooth. On iOS this is best-effort
-  /// `true`.
+  /// Whether Wi-Fi is on (Android). Large files need it between Android
+  /// phones; with it off they are refused or fail with `tooLargeForBluetooth`.
+  /// On iOS this is best-effort `true`.
   Future<bool> isWifiEnabled() async =>
       await _methods.invokeMethod<bool>('isWifiEnabled') ?? true;
 
@@ -353,6 +630,17 @@ class HopcastFlutter {
   /// Progress and completion are reported through [transfers] / [transferEvents]
   /// (`bulkStarted` → `transferProgress`/`fileProgress`/`fileCompleted` →
   /// `bulkFinished`).
+  ///
+  /// Deprecated since 0.6.0: [trySendFiles] says **why** nothing was sent
+  /// (e.g. [HopcastSendRefusalReason.tooLargeForBluetooth]) instead of a
+  /// silent `null`. `sendFiles` keeps its 0.4.x behaviour (on iOS: connect
+  /// first, then send, with a synthetic `bulkStarted` / `bulkFinished`
+  /// bracket whose id is also accepted by [cancelTransfer]). Since
+  /// 0.6.0, a payload too large for Bluetooth with no Wi-Fi possible
+  /// returns an id followed, for every recipient, by `transferFailed`
+  /// ([HopcastTransferErrorReason.tooLargeForBluetooth]) and `failed`.
+  @Deprecated('Use trySendFiles, which returns a typed refusal reason. '
+      'Will be removed in 1.0.')
   Future<String?> sendFiles({
     required List<String> endpointIds,
     required List<String> filePaths,
@@ -364,6 +652,86 @@ class HopcastFlutter {
         'metadata': metadata,
       });
 
+  /// Sends [filePaths] to [endpointIds] and says **why** when nothing was
+  /// sent. Since 0.6.0 — prefer it to [sendFiles].
+  ///
+  /// * [HopcastSendFilesResult.isStarted]: the transfer exists; follow it on
+  /// [transferEvents] (progress, then per recipient a `stateChanged` with
+  /// `finished` / `cancelled` / `failed`, the latter preceded by a
+  /// `transferFailed` carrying a typed [HopcastTransferErrorReason]).
+  /// * refused ([HopcastSendFilesResult.refusalReason]): nothing was created,
+  /// nothing left the device, **no event follows**. With
+  /// [HopcastSendRefusalReason.tooLargeForBluetooth] the app decides: shrink
+  /// the file under [HopcastPeerInfo.maxFileBytes], send to the other
+  /// recipients only, or give up.
+  ///
+  /// Above the Bluetooth cap with a peer that [HopcastPeerInfo.canUpgradeToWifi]
+  /// (same platform), the send is started and **waits for Wi-Fi**: the sender
+  /// gets [outgoingPendingPayloads], the receiver [pendingPayloads].
+  ///
+  /// Neighbors are linked automatically over Bluetooth, so the call is
+  /// normally immediate; recipients not connected yet are invited first (the
+  /// call then resolves once they are connected, or after a bounded wait,
+  /// ~25 s on iOS).
+  ///
+  /// [metadata] is delivered to the receiver in the `invitation` event
+  /// (`meta`). [disconnectAfterTransfer] is **Android only** (`null` keeps the
+  /// [build] default).
+  Future<HopcastSendFilesResult> trySendFiles({
+    required List<String> endpointIds,
+    required List<String> filePaths,
+    String? metadata,
+    bool? disconnectAfterTransfer,
+  }) async {
+    final m =
+        await _methods.invokeMethod<Map<dynamic, dynamic>>('trySendFiles', {
+      'endpointIds': endpointIds,
+      'filePaths': filePaths,
+      'metadata': metadata,
+      if (disconnectAfterTransfer != null)
+        'disconnectAfterTransfer': disconnectAfterTransfer,
+    });
+    return HopcastSendFilesResult.fromMap(m);
+  }
+
+  /// Cancels a transfer whatever its state, for **all** its recipients, from
+  /// either side. Since 0.6.0.
+  ///
+  /// Sender side it covers a transfer waiting for acceptance, one waiting for
+  /// Wi-Fi (the Bluetooth `pending` is withdrawn) and one in flight. The SDK
+  /// then reports `stateChanged(cancelled)` once per recipient and **nothing
+  /// else** for that transfer, so the app may delete the source file right
+  /// after. Unknown or finished id: no-op. Accepts the id returned by
+  /// [trySendFiles] (and by [sendFiles]).
+  Future<void> cancelTransfer(String transferId) =>
+      _methods.invokeMethod('cancelTransfer', {'transferId': transferId});
+
+  /// Asks [endpointIds] for a connection (the automatic mode links neighbors
+  /// over Bluetooth by itself and [trySendFiles] invites on its own; needed
+  /// before [sendBytes] only with a deprecated migration transport). Connections are auto-accepted on the
+  /// other side. Since 0.6.0.
+  Future<void> inviteNeighbors(List<String> endpointIds) =>
+      _methods.invokeMethod('inviteNeighbors', {'endpointIds': endpointIds});
+
+  /// Sends a small opaque message (≤ [kHopcastMaxAppBytes] = 24 000 bytes) to
+  /// already-connected peers, received on [appBytes]. No invitation, no
+  /// transfer id, no event. Returns `false` when no recipient is connected or
+  /// the payload is too large. Since 0.6.0.
+  ///
+  /// Over Bluetooth the link is not encrypted: encrypt private content end to
+  /// end in the app.
+  Future<bool> sendBytes({
+    required List<String> endpointIds,
+    required Uint8List bytes,
+  }) async {
+    if (bytes.length > kHopcastMaxAppBytes) return false;
+    return await _methods.invokeMethod<bool>('sendBytes', {
+          'endpointIds': endpointIds,
+          'bytes': bytes,
+        }) ??
+        false;
+  }
+
   /// Accepts an incoming transfer invitation (MANUAL policy).
   Future<void> acceptTransfer(String transferId) =>
       _methods.invokeMethod('acceptTransfer', {'transferId': transferId});
@@ -372,7 +740,9 @@ class HopcastFlutter {
   Future<void> rejectTransfer(String transferId) =>
       _methods.invokeMethod('rejectTransfer', {'transferId': transferId});
 
-  /// Releases the SDK and all native resources. After [release] you may [build]
-  /// again to reuse the SDK.
+  /// Releases the SDK and all native resources (also clears
+  /// [integrationError]). After [release] you may [build] again to reuse the
+  /// SDK. iOS: also forgets the configuration kept for the early rebuild on a
+  /// Bluetooth background relaunch.
   Future<void> release() => _methods.invokeMethod('release');
 }

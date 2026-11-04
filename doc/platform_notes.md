@@ -1,8 +1,9 @@
 # Platform notes
 
-The Dart API is identical on both platforms, but the underlying transports
-differ. This page documents the platform-specific behaviour you can observe
-from your app.
+The Dart API is identical on both platforms, and both run the same automatic
+mode (Bluetooth LE + peer-to-peer Wi-Fi), but the Wi-Fi technologies and the OS
+rules differ. This page documents the platform-specific behaviour you can
+observe from your app. French version: [platform_notes.fr.md](platform_notes.fr.md).
 
 ---
 
@@ -16,29 +17,94 @@ happens". Exchange reporting is fully automatic — no Dart-side work is needed.
 
 ---
 
-## No cross-platform interop
+## Integration requirements (both platforms) — 0.6.0
 
-**iOS talks to iOS; Android talks to Android.** Each platform uses its own native
-peer-to-peer transport, and the two are mutually incompatible.
+The SDK never degrades silently: a missing `Info.plist` entry (iOS) or manifest
+item / API level (Android) keeps the engine off and is reported by
+`integrationError()` / `buildOrThrow()` with every missing item
+([integration.md §R](integration.md#r-requirements-checked-by-build-summary)).
 
-An iPhone and an Android phone will **not** discover each other, by design.
-Surface this in your UX if your user base is mixed.
+---
+
+## Links and cross-platform (iPhone ↔ Android) — 0.6.0
+
+There is no transport to choose: the SDK picks the link per peer and per send.
+
+| Pair | Discovery, `sendBytes`, files ≤ cap | Larger files |
+|---|---|---|
+| iPhone ↔ iPhone | Bluetooth LE (Wi-Fi when a channel is open) | Wi-Fi (Network.framework / AWDL): the send waits for Wi-Fi, the peer is woken over Bluetooth |
+| Android ↔ Android (API 29+) | Bluetooth LE (Wi-Fi when a channel is open) | Wi-Fi Direct (Wi-Fi Aware fallback), negotiated over Bluetooth, no user dialog |
+| iPhone ↔ Android | Bluetooth LE only | **refused** with `tooLargeForBluetooth` (no Wi-Fi between iPhone and Android) |
+
+**The SDK proposes, the app decides.** The Bluetooth cap (256 KiB per send by
+default, sum of the files, configurable 0…2 MiB with `bluetoothMaxFileBytes`,
+effective = min of both sides) is reported per peer by `peers` /
+`peerInfo().maxFileBytes`, and `canUpgradeToWifi` says what happens above it:
+
+- `true` (same platform, Wi-Fi possible): `trySendFiles` starts and the send
+  **waits for Wi-Fi** — the sender gets `outgoingPendingPayloads`, the receiver
+  `pendingPayloads`; the file leaves when the Wi-Fi channel opens (≤ 10 min,
+  then `connectionTimeout`). If Wi-Fi becomes impossible meanwhile (recipient's
+  Wi-Fi off, Wi-Fi lost): `transferFailed(tooLargeForBluetooth)`.
+- `false` (iPhone ↔ Android, Wi-Fi off, Android API < 29): `trySendFiles` is
+  refused with `HopcastSendRefusalReason.tooLargeForBluetooth` — nothing is
+  created and no event follows. Compress the media under the cap, send to the
+  other recipients only, or give up: that is the app's call.
+
+If you encrypt and pad end to end, size the plaintext so that the **padded
+ciphertext** stays under the cap. 256 KiB take 7–20 s over Bluetooth.
+
+The Bluetooth link is not encrypted (protocol v1); Network.framework uses
+TLS-PSK; Wi-Fi Direct / Aware frames are not TLS-protected. Encrypt private
+content end to end in the app.
+
+**Display name.** In online / hybrid mode a phone advertises its backend device
+id: show `HopcastPeer.label` (`alias ?? displayName`). When a peer's app is
+relaunched, its stale entry disappears within ~3 s.
+
+There is no Android access point → iPhone Wi-Fi path: it is not part of the
+native public API.
+
+### iOS background relaunch (Bluetooth)
+
+iOS relaunches a terminated app in the background for a Bluetooth event
+(CoreBluetooth state restoration; not after a force-quit by the user), and
+HopcastKit must then be built during launch. **The plugin does it natively**
+(0.6.0): on every launch it rebuilds the SDK from the configuration of the
+last successful Dart `build()` before Dart runs, restarts sharing if it was on
+and the device is provisioned, and keeps the `pendingPayloads` notices and
+transfer invitations received before Dart listens, replaying them to the first
+listener. Details and opt-out: [lifecycle.md](lifecycle.md#ios-early-build-on-launch).
 
 ---
 
 ## iOS
 
-### First send to a new peer has a short delay
+### Background behaviour
 
-`sendFiles` returns its bulk id immediately, but the actual transfer starts
-after the connection to each recipient is established (automatic, up to ~25 s
-per peer). Expect a short pause before the first `transferProgress` event when
-sending to a peer for the first time; subsequent sends are faster.
+| App state | Bluetooth (discovery, links, `sendBytes`, files ≤ cap) | Peer-to-peer Wi-Fi | Large incoming file |
+|---|---|---|---|
+| Foreground | yes | yes | received over Wi-Fi |
+| Background / screen locked | yes (slower discovery) | no sustained Wi-Fi; a ~25 s window on a Bluetooth wake (`backgroundWifiUpgrade`, default on) | `pendingPayloads` once (post a notification); fetched in the window or back in the foreground |
+| Terminated by the system | yes: relaunched in the background by Bluetooth (early build) | as background | as background |
+| Force-quit by the user | no, until the user opens the app | no | no |
+
+Timers do not run while suspended: resend your own unacknowledged messages on
+`peers` changes / on foreground, never only on a timer.
+
+### First send to a new peer
+
+In the automatic mode neighbours are linked over Bluetooth by themselves and
+`trySendFiles` is immediate. With a deprecated migration transport
+(`iosMultipeer`, `iosNetworkAndMultipeer`) a recipient must be connected first:
+`trySendFiles` invites it and resolves once it is (bounded wait, ~25 s); the
+deprecated `sendFiles` returns its bulk id immediately and connects in the
+background.
 
 ### Bulk events
 
 The `bulkStarted … bulkFinished` bracket is delivered on both platforms:
-`bulkStarted` right after `sendFiles`, `bulkFinished` once every recipient
+`bulkStarted` right after the (deprecated) `sendFiles`, `bulkFinished` once every recipient
 reaches a terminal state (at the latest ~90 s after a stalled send), carrying
 the per-peer `outcomes`.
 
@@ -47,11 +113,12 @@ the per-peer `outcomes`.
 Calling `startSharing()` again at any time is safe and refreshes discovery —
 e.g. when the user reopens your sharing screen.
 
-### `requestPermissions` / `isWifiEnabled`
+### `requestPermissions` / `missingPermissions` / `isWifiEnabled`
 
-iOS exposes no API to explicitly request "Local Network" or to read the Wi-Fi
-state, so both return best-effort `true`. The Local Network prompt is shown by
-the system on the first Bonjour discovery (first `startSharing()`).
+iOS exposes no API to explicitly request the Bluetooth / "Local Network"
+permissions or to read the Wi-Fi state: `requestPermissions()` and
+`isWifiEnabled()` return best-effort `true`, `missingPermissions()` is empty.
+The prompts are shown by the system on first use (first `startSharing()`).
 
 ### Received files location
 
@@ -71,43 +138,36 @@ shrink, or repackage): doing so can break the SDK and badly regress D2D
 throughput. Integrate it as-is. Your app's own R8 pass is fine: the AAR's
 consumer rules cover it, no Hopcast rule is needed in your app.
 
-### Connections are released after each transfer (by default)
+### Foreground service and background
 
-By default (`autoDisconnectAfterTransfer: true`), when a transfer finishes the
-connection to the peer is released — this keeps the next transfer (possibly to
-a different device) at full Wi-Fi speed. The peer stays discoverable and is
-reconnected transparently on the next send; you don't manage connections
-yourself.
+`build()` requires a `connectedDevice` foreground service declared in your
+manifest (the SDK's `HopcastService` or your own). Discovery + advertising run
+while the app is in the foreground and stop in the background unless you build
+with `keepSharingInBackground: true` **and** start that service from a visible
+activity once the Bluetooth permissions are granted. Swiping the task away
+stops `HopcastService`. API 26–28: Bluetooth only (`canUpgradeToWifi` is
+`false`).
 
-The price: every send pays a new connection **and** a Bluetooth → Wi-Fi
-Direct / Aware upgrade, up to **~15 s between devices joined to different
-Wi-Fi networks**. If your app sends several times in a row to the same peer
-(e.g. photo after photo), build with `autoDisconnectAfterTransfer: false`:
+### Wi-Fi Direct and Wi-Fi state
 
-- the link stays open after each send, so the following `sendFiles` to that
-  peer start immediately;
-- a device holds **one** D2D link at a time: while you keep a link to A, a
-  device B cannot connect to you. The SDK frees the link itself when you send
-  to another peer (after running transfers finish); `stopSharing()` frees it
-  too;
-- sending a list of files in **one** `sendFiles` call is a single transfer over
-  a single connection — the simplest way to send a batch, whatever the option.
+Large files between Android phones go over Wi-Fi Direct (Wi-Fi Aware as
+fallback), negotiated over Bluetooth, without a system dialog (API 29+). The
+receiver needs Wi-Fi on: otherwise the sender gets
+`transferFailed(tooLargeForBluetooth)`. `isWifiEnabled()` lets the app nudge the
+user. With the Wi-Fi hotspot (tethering) on, Wi-Fi Direct may be unavailable.
 
-iOS ignores the option: the MultipeerConnectivity session already stays open
-across sends until `stopSharing()` / `release()`.
+### `autoDisconnectAfterTransfer`
 
-### Mobile hotspot blocks the fast path
-
-When a device has its Wi-Fi hotspot (tethering) on, Android does not let Nearby
-Connections create the Wi-Fi Direct / Aware data link: transfers still work but
-stay on Bluetooth (much slower). This is an OS constraint no SDK can work
-around; ask users to turn the hotspot off for large transfers.
+Only effective with the deprecated `androidNearby` migration transport (one
+Nearby link at a time, released after each send by default). The automatic mode
+keeps its Bluetooth links (up to 8) and brings Wi-Fi up per large send.
 
 ### Sharing follows the app lifecycle
 
 Discovery + advertising run continuously while the app is in the foreground
-and stop in the background (releasing Bluetooth/Wi-Fi). Calling
-`startSharing()` again at any time is safe and refreshes discovery.
+and stop in the background (releasing Bluetooth/Wi-Fi) unless
+`keepSharingInBackground` is set (see above). Calling `startSharing()` again at
+any time is safe.
 
 ### Received files location
 
@@ -118,12 +178,12 @@ Received files land in `filesDir/hopcast_inbox/…`; that absolute path is what
 
 ## Transport & performance (both platforms)
 
-- **Wi-Fi must be on** on both devices for a fast transfer. Off ⇒ Bluetooth
-  fallback (~100× slower). Use `isWifiEnabled()` (Android) and nudge the
-  user to enable Wi-Fi.
-- **One active transfer at a time** per device. Serialise multi-target sends
-  where possible.
-- Discovery + signalling ride Bluetooth; the file bytes ride Wi-Fi.
+- Discovery, wake-up, messages and files up to the Bluetooth cap ride
+  Bluetooth LE (256 KiB in 7–20 s); larger files ride peer-to-peer Wi-Fi
+  between phones of the same platform, switched on by the SDK.
+- Large files need Wi-Fi on both devices (Android); otherwise they are refused
+  or fail with `tooLargeForBluetooth`.
+- Up to 8 simultaneous Bluetooth links; a send waiting for Wi-Fi is kept 10 min.
 
 ## Online mode (both platforms)
 
@@ -132,12 +192,14 @@ Received files land in `filesDir/hopcast_inbox/…`; that absolute path is what
   `TransferHandoff` fields (`sessionId`, `peerDeviceId`, `startedAt`,
   `completedAt`), the legacy single handoff listener (every transfer, incl.
   user-triggered), `provision(context, …)` before build, auto-sync /
-  `ContentProvider`, `NeighborArrivalListener`, app-bytes side channel, Wi-Fi
-  state listener, trust store and `sessionId`. Same for the read-only transfer
-  state added in Android SDK 0.5.2 (`connectedPeers`, `activeTransfers`,
-  `isTransferInProgress`) and `runProtocolSelfCheck()`: the iOS SDK has no
-  equivalent, so the plugin does not expose them.
-- Don't `declareNeed` while one of your own `sendFiles` is still running
+  `ContentProvider`, `NeighborArrivalListener`, Wi-Fi state listener, trust
+  store and `sessionId`, `activeTransfers`, `isTransferInProgress`,
+  `disconnect` and `runProtocolSelfCheck()`: the iOS SDK has no equivalent, so
+  the plugin does not expose them. Since 0.6.0 both SDKs share `connectedPeers`
+  and the app-bytes channel (`sendBytes` / `appBytes`), which are exposed;
+  Android's `getMissingPermissions()` is exposed as `missingPermissions()`
+  (empty on iOS).
+- Don't `declareNeed` while one of your own sends is still running
   (wait for its `bulkFinished`): the orchestrated delivery would compete for
   the single D2D link. On Android, SDK 0.5.2 queues orchestrated sends per peer
   and never tears down a link still in use, but sequencing them in the app
@@ -145,7 +207,8 @@ Received files land in `filesDir/hopcast_inbox/…`; that absolute path is what
 - `transferHandoffs` only carries orchestrated transfers (`instructionId` is
   always set), on both platforms.
 - In online / hybrid mode the SDK advertises its backend `deviceUuid` to peers
-  instead of `deviceId`. On iOS the advertised name is fixed at `build()` time
+  instead of `deviceId` (which travels as `HopcastPeerInfo.alias`; show
+  `HopcastPeer.label`). On iOS the advertised name is fixed at `build()` time
   (before provisioning it is a per-install UUID): if you build before the first
   `provision`, `release()` + `build()` once afterwards so peers see the
   `device_id`. Android resolves it lazily.

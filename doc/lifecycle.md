@@ -7,13 +7,50 @@ no-op until you `release()`. It's safe to call `build()` on every app start —
 wire it into your bootstrap.
 
 ```dart
-await hopcast.requestPermissions();
-await hopcast.build(deviceId: myUniqueName, serviceId: 'myapp');
+await hopcast.buildOrThrow(deviceId: myUniqueName, serviceId: 'myapp');
+if ((await hopcast.missingPermissions()).isNotEmpty) {
+  await hopcast.requestPermissions();
+}
 if (!await hopcast.isProvisioned()) {
   await hopcast.provision(sdkKey: 'pk_live_…', userId: user.id);
 }
 await hopcast.startSharing();
 ```
+
+`build()` also checks the integration requirements: use `buildOrThrow()` (or
+read `integrationError()`) so that a missing `Info.plist` / manifest entry fails
+loudly in development instead of a silent "nobody around".
+
+## iOS: early build on launch
+
+iOS relaunches a terminated app **in the background** for a Bluetooth event
+(CoreBluetooth state restoration), and HopcastKit must then be built during
+launch — before Dart runs (with the UIScene / implicit-engine templates Dart may
+not run at all in such a launch). Since 0.6.0 the plugin handles it
+natively:
+
+- each successful Dart `build()` (integration complete) persists its
+  configuration in `UserDefaults`; `startSharing()` / `stopSharing()` persist the
+  sharing intent; `release()` forgets both;
+- on every launch, at `UIApplicationDidFinishLaunchingNotification` (and at
+  plugin registration), the plugin rebuilds the SDK from that configuration,
+  registers its listeners and, if sharing was on and the device is provisioned,
+  starts sharing;
+- `pendingPayloads` notices and transfer invitations received before Dart
+  listens are kept (up to 32 each) and replayed to the first listener;
+- the later Dart `build()` with the same configuration is a no-op; with a
+  different one (e.g. a new `serviceId` after an app update) the plugin
+  rebuilds with the Dart configuration.
+
+Consequences: on a normal launch the SDK may already be built — and sharing
+already started — before your Dart bootstrap; keep calling `build()` as usual.
+Call `release()` only when the user really leaves the feature (e.g. logs out),
+otherwise the next background relaunch is not handled. To opt out, set the
+`Info.plist` key `HopcastEarlyBuild` to `NO`. A host app may also call
+`HopcastEarlyBuild.runIfNeeded()` itself at the top of
+`application(_:didFinishLaunchingWithOptions:)` (idempotent). Android needs no
+equivalent: background operation relies on the `connectedDevice` foreground
+service.
 
 ## Provision once, right after login
 
@@ -42,38 +79,37 @@ as the demo does). Don't regenerate it on every launch.
 
 `HopcastNeighbor.endpointId` is only valid for the current discovery session and
 changes between sessions. **Never persist it.** Always resolve it from the latest
-`neighbors` snapshot immediately before calling `sendFiles`:
+`neighbors` / `peers` snapshot immediately before calling `trySendFiles`:
 
 ```dart
-final peers = await hopcast.neighbors.first;      // or your cached last snapshot
-final ids = peers.where(isSelected).map((n) => n.endpointId).toList();
-await hopcast.sendFiles(endpointIds: ids, filePaths: paths);
+final peers = await hopcast.peers.first;          // or your cached last snapshot
+final ids = peers.where(isSelected).map((p) => p.endpointId).toList();
+final r = await hopcast.trySendFiles(endpointIds: ids, filePaths: paths);
 ```
 
 ## Subscribe before you share
 
 Attach your `neighbors` and `transferEvents` listeners **before** `startSharing()`
 so you don't miss early events. Late subscribers to `neighbors` still get the last
-snapshot replayed, but transfer events are not buffered.
+snapshot replayed, but transfer events are not buffered (iOS exception:
+invitations and pending payloads received before the very first listener, see
+above).
 
-## Wi-Fi = throughput
+## Bluetooth cap and Wi-Fi
 
-Discovery works on Bluetooth alone, but transfers are only fast over Wi-Fi. Check
-`isWifiEnabled()` (Android) and prompt the user to turn Wi-Fi on before a large
-send. On Android 13+, make sure `NEARBY_WIFI_DEVICES` is granted (covered by
-`requestPermissions()`).
+Messages and files up to the Bluetooth cap (256 KiB by default) ride Bluetooth;
+larger files need Wi-Fi between phones of the same platform and are refused
+between iPhone and Android. Read `peer.info?.maxFileBytes` and
+`canUpgradeToWifi` before sending media and decide (recompress, wait, give up).
+On Android check `isWifiEnabled()` before a large send and make sure
+`missingPermissions()` is empty (`NEARBY_WIFI_DEVICES` on Android 13+).
 
-## Foreground continuous discovery
+## Background
 
-Keep the app foreground while sharing. The plugin advertises/discovers
-continuously in the foreground and stops in the background to save the radios
-(Android drives this off the process lifecycle automatically).
-
-## Serialise big sends
-
-Only one transfer is active at a time per device. For many recipients or large
-payloads, prefer sending sequentially (send to A, await `bulkFinished`, then B)
-rather than fanning out.
+iOS keeps Bluetooth running in the background thanks to the `Info.plist`
+background modes. Android stops advertising/discovery in the background unless
+you build with `keepSharingInBackground: true` and start the `connectedDevice`
+foreground service.
 
 ## Approve incoming transfers (MANUAL policy)
 

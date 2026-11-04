@@ -1,5 +1,5 @@
 group = "fr.hopcast.flutter"
-version = "0.4.1"
+version = "0.6.0"
 
 buildscript {
     ext.kotlin_version = "2.1.0"
@@ -13,20 +13,40 @@ buildscript {
     }
 }
 
-// The Hopcast SDK is bundled with this plugin as a self-contained Maven
-// repository (AAR + POM + Gradle module metadata) — binary only, no source.
-// It must be visible not only to THIS plugin project but also to the consuming
-// app project, because `fr.hopcast:sdk-hopcast-android` becomes a transitive
-// dependency on the app's runtime classpath (resolved with the app's repos).
-// `${projectDir}` here is this plugin's android/ directory, so the path stays
-// correct regardless of where the host app lives. The consumer needs no setup.
-def hopcastLocalRepo = "${projectDir}/repo"
+// The Hopcast SDK (binary AAR, R8-hardened) is resolved from Maven. It must be
+// visible not only to THIS plugin project but also to the consuming app project,
+// because `fr.hopcast:sdk-hopcast-android` becomes a transitive dependency on the
+// app's runtime classpath (resolved with the app's repos). The consumer needs no
+// setup: the repositories are injected below.
+//
+// * Release (default): the public static Maven repository
+//   https://raw.githubusercontent.com/Hopcast/hopcast-sdk-android/main/maven
+// * Release-candidate testing: set HOPCAST_MAVEN_LOCAL=1 in the environment (or
+//   the Gradle property `hopcastMavenLocal=true`) to resolve fr.hopcast:* from
+//   ~/.m2 first (`./gradlew publishToMavenLocal` in the Android SDK repo).
+// Both repositories are restricted to the `fr.hopcast` group.
+def hopcastSdkVersion = "0.6.0"
+def hopcastPublicMaven = "https://raw.githubusercontent.com/Hopcast/hopcast-sdk-android/main/maven"
+def hopcastUseMavenLocal = (System.getenv("HOPCAST_MAVEN_LOCAL") == "1") ||
+        (rootProject.findProperty("hopcastMavenLocal")?.toString() == "true")
+
+def hopcastRepos = { handler ->
+    if (hopcastUseMavenLocal) {
+        handler.mavenLocal {
+            content { includeGroup("fr.hopcast") }
+        }
+    }
+    handler.maven {
+        url = uri(hopcastPublicMaven)
+        content { includeGroup("fr.hopcast") }
+    }
+}
 
 rootProject.allprojects {
     repositories {
         google()
         mavenCentral()
-        maven { url = uri(hopcastLocalRepo) }
+        hopcastRepos(delegate)
     }
 }
 
@@ -53,11 +73,13 @@ repositories {
     // Also declared here for this plugin project's own resolution. The POM/module
     // brings the SDK's transitive dependencies, which resolve from
     // google()/mavenCentral().
-    maven { url = uri(hopcastLocalRepo) }
+    google()
+    mavenCentral()
+    hopcastRepos(delegate)
 }
 
 dependencies {
-    implementation "fr.hopcast:sdk-hopcast-android:0.5.2"
+    implementation "fr.hopcast:sdk-hopcast-android:$hopcastSdkVersion"
     // ProcessLifecycleOwner — drives continuous foreground advertising/discovery.
     implementation "androidx.lifecycle:lifecycle-process:2.6.1"
 }

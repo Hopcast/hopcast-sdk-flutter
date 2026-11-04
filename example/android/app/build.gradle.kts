@@ -23,8 +23,9 @@ android {
 
     defaultConfig {
         applicationId = "fr.hopcast.hopcast_flutter_example"
-        // Hopcast requires minSdk 21 (Android 5.0).
-        minSdk = maxOf(flutter.minSdkVersion, 21)
+        // Hopcast 0.6.0 needs API 26+ at runtime (integrationError minApiLevel below);
+        // minSdk 26 keeps older devices out of the store.
+        minSdk = maxOf(flutter.minSdkVersion, 26)
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName

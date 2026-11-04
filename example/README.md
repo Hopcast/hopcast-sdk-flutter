@@ -3,12 +3,20 @@
 A runnable demo of the `hopcast_flutter` package. It shows the full generic flow
 with a UI:
 
-- **Bootstrap** — request permissions, `build(deviceId:, serviceId:)`, `startSharing()`.
-- **Live neighbours** — a list that updates as devices appear/disappear, with
-  multi-select.
-- **Send** — generate demo files (~256 KB each) and `sendFiles()` to the selected
-  peers, with a progress bar (`transferProgress` / `fileProgress`) and a final
-  delivery summary (`bulkFinished`).
+- **Bootstrap** — request permissions, `build(deviceId:, serviceId:,
+  offlineTransport: bluetoothAndWifi)`, `startSharing()`; the transport in use
+  is shown on the status card.
+- **Live peers** — a list that updates as devices appear/disappear, with
+  multi-select, platform icon, links and the per-peer file cap (`peers`).
+- **Send** — generate demo files (~256 KB each) and `trySendFiles()` to the
+  selected peers, with a progress bar (`transferProgress` / `fileProgress`), a
+  **Cancel** button (`cancelTransfer`) and a delivery summary built from the
+  per-recipient `stateChanged` events and typed `errorReason`s. A refusal is
+  shown as such; on `tooLargeForBluetooth` the demo offers **Shrink & resend**
+  (regenerates the payload under the peer's cap — the app's decision, not the
+  SDK's).
+- **Message** — the small button sends a text with `sendBytes()`; incoming
+  `appBytes` and `pendingPayloads` notices are shown on the status card.
 - **Receive** — an incoming `invitation` dialog (Accept / Decline / Always /
   Block → `acceptTransfer` / `rejectTransfer`), receive progress, and a list of
   received files (their `localPath`).
@@ -20,8 +28,18 @@ There is **no domain logic** here — everything is expressed in terms of generi
 
 ## Run it
 
-You need **two devices on the same platform** (iOS↔iOS or Android↔Android —
-there is no cross-platform interop).
+You need **two devices**. With the demo's default transport
+(`--dart-define=HOPCAST_TRANSPORT=bluetoothAndWifi`) an iPhone and an Android
+phone see each other over Bluetooth (files ≤ 256 KiB across platforms). Use
+`HOPCAST_TRANSPORT=native` to keep the native defaults (Android: Nearby).
+
+Release candidate: before the first build, put the iOS binary in place and
+resolve the Android AAR from `~/.m2`:
+
+```bash
+../tool/fetch_ios_sdk.sh --local <path/to/HopcastKit.xcframework>   # iOS
+HOPCAST_MAVEN_LOCAL=1 flutter build apk --debug                      # Android
+```
 
 ```bash
 cd example
@@ -47,8 +65,8 @@ Give the devices a few seconds to find each other, select a peer, and tap
 | `lib/src/trust.dart` | generic allow/block + accept-mode policy |
 | `lib/src/friendly_name.dart` | stable per-install device name |
 | `android/app/build.gradle.kts` | minSdk 21, core library desugaring, packaging excludes |
-| `ios/Runner/Info.plist` | `NSLocalNetworkUsageDescription`, `NSBonjourServices`, Bluetooth usage |
-| `ios/Podfile` | `platform :ios, '15.0'` |
+| `ios/Runner/Info.plist` | `NSLocalNetworkUsageDescription`, `NSBonjourServices`, `NSBluetoothAlwaysUsageDescription`, `UIBackgroundModes` (Bluetooth) |
+| `ios/Podfile` | `platform :ios, '15.0'`, pods raised to iOS 15 (Xcode 27) |
 
 The demo's `serviceId` is `hopcastdemo` (see `kDemoServiceId` in `main.dart`),
 which matches the `NSBonjourServices` entries in `ios/Runner/Info.plist`.

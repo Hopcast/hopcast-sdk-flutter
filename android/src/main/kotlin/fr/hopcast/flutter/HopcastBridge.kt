@@ -11,13 +11,21 @@ import fr.hopcast.sdk.HopcastSDK
 import fr.hopcast.sdk.enums.IncomingTransferPolicy
 import fr.hopcast.sdk.enums.InfraType
 import fr.hopcast.sdk.enums.Mode
+import fr.hopcast.sdk.enums.OfflineTransport
 import fr.hopcast.sdk.enums.TransferEvent
 import fr.hopcast.sdk.listeners.DeviceDiscoveryListener
+import fr.hopcast.sdk.listeners.OnAppBytesReceivedListener
 import fr.hopcast.sdk.listeners.OnlineEventListener
+import fr.hopcast.sdk.listeners.PeerLinksListener
+import fr.hopcast.sdk.listeners.PendingPayloadListener
 import fr.hopcast.sdk.listeners.TransferHandoffListener
 import fr.hopcast.sdk.listeners.TransferListener
+import fr.hopcast.sdk.model.IntegrationRequirement
 import fr.hopcast.sdk.model.Neighbor
 import fr.hopcast.sdk.model.OnlineConfig
+import fr.hopcast.sdk.model.PeerInfo
+import fr.hopcast.sdk.model.PendingPayload
+import fr.hopcast.sdk.model.SendFilesResult
 import fr.hopcast.sdk.model.TransferHandoff
 import io.flutter.plugin.common.EventChannel
 import java.io.File
@@ -43,6 +51,18 @@ object HopcastBridge {
     private var transfersSink: EventChannel.EventSink? = null
     private var onlineSink: EventChannel.EventSink? = null
     private var handoffsSink: EventChannel.EventSink? = null
+    private var peersSink: EventChannel.EventSink? = null
+    private var appBytesSink: EventChannel.EventSink? = null
+    private var pendingSink: EventChannel.EventSink? = null
+    private var outgoingPendingSink: EventChannel.EventSink? = null
+
+    // Effective transport after build (NEARBY keeps the 0.4.x stop/start sharing refresh).
+    @Volatile private var effectiveTransport: OfflineTransport? = null
+    // Android-only option: keep advertising + discovery when the app goes to the background.
+    @Volatile private var keepSharingInBackground = false
+    // Last raw neighbour list (self excluded, de-duplicated) — base of the peers snapshot.
+    @Volatile private var lastNeighborList: List<Neighbor> = emptyList()
+    @Volatile private var lastPeers: List<Map<String, Any?>> = emptyList()
 
     @Volatile private var builtMode: Mode = Mode.OFFLINE_ONLY
     // Online mode requested by Dart: keeps the radios on across background transitions.
@@ -56,13 +76,51 @@ object HopcastBridge {
         override fun onNeighborsChanged(neighbors: List<Neighbor>) {
             Log.i(TAG, "onNeighborsChanged: count=${neighbors.size}")
             // Exclude self and de-duplicate by endpointId.
-            val payload = neighbors
+            val filtered = neighbors
                 .filter { it.displayName != myDeviceId }
                 .distinctBy { it.endpointId }
-                .map { mapOf("endpointId" to it.endpointId, "displayName" to it.displayName) }
+            val payload = filtered.map { mapOf("endpointId" to it.endpointId, "displayName" to it.displayName) }
             lastNeighbors = payload
+            lastNeighborList = filtered
             main.post { neighborsSink?.success(payload) }
+            emitPeers()
         }
+    }
+
+    // Capabilities changed (links, maxFileBytes, foreground): new peers snapshot.
+    private val peerLinksListener = PeerLinksListener { _ -> emitPeers() }
+
+    private val pendingPayloadListener = object : PendingPayloadListener {
+        // Receiver: a large payload waits for Wi-Fi (Bluetooth wake).
+        override fun onPendingPayload(pending: PendingPayload) {
+            val map = pendingToMap(pending)
+            main.post { pendingSink?.success(map) }
+        }
+
+        // Sender (0.6.0-rc2): this send waits for Wi-Fi with that recipient.
+        override fun onOutgoingPendingPayload(
+            transferId: String,
+            recipient: Neighbor,
+            expiresAtMs: Long,
+            upgrade: PendingPayload.Upgrade,
+        ) {
+            val map = mapOf<String, Any?>(
+                "transferId" to transferId,
+                "recipient" to mapOf("endpointId" to recipient.endpointId, "displayName" to recipient.displayName),
+                "expiresAtMs" to expiresAtMs,
+                "upgrade" to camel(upgrade.name),
+            )
+            main.post { outgoingPendingSink?.success(map) }
+        }
+    }
+
+    private val appBytesListener = OnAppBytesReceivedListener { peer, bytes ->
+        val map = mapOf<String, Any?>(
+            "endpointId" to peer.endpointId,
+            "displayName" to peer.displayName,
+            "bytes" to bytes,
+        )
+        main.post { appBytesSink?.success(map) }
     }
 
     private val transferListener = object : TransferListener {
@@ -75,6 +133,8 @@ object HopcastBridge {
                 "isReceiver" to true,
                 "transferId" to invitation.transferId,
                 "senderName" to invitation.sender.displayName,
+                "peerName" to invitation.sender.displayName,
+                "endpointId" to invitation.sender.endpointId,
                 "fileCount" to invitation.files.size,
                 "totalBytes" to invitation.totalBytes,
                 "meta" to meta,
@@ -88,7 +148,16 @@ object HopcastBridge {
             state: fr.hopcast.sdk.enums.TransferState,
             peer: Neighbor,
         ) {
-            // The fine-grained TransferEvents below carry everything Flutter needs.
+            // Per-recipient state (0.6.0): terminal outcomes of trySendFiles sends
+            // (finished / cancelled / failed) are only visible here.
+            emitTransfer(mapOf(
+                "type" to "stateChanged",
+                "transferId" to transferId,
+                "isReceiver" to isReceiver,
+                "state" to camel(state.name.removePrefix("TRANSFER_")),
+                "peerName" to peer.displayName,
+                "endpointId" to peer.endpointId,
+            ))
         }
 
         override fun onTransferEvent(event: TransferEvent) {
@@ -125,6 +194,9 @@ object HopcastBridge {
         mode: Mode,
         onlineConfig: OnlineConfig?,
         autoDisconnectAfterTransfer: Boolean,
+        offlineTransport: String?,
+        bluetoothMaxFileBytes: Int?,
+        keepInBackground: Boolean,
         context: Context,
         lifecycleOwner: LifecycleOwner?,
         cacheDir: File,
@@ -162,12 +234,27 @@ object HopcastBridge {
                 .setMode(mode)
                 .apply {
                     if (mode != Mode.OFFLINE_ONLY) setOnlineConfig(onlineConfig ?: OnlineConfig())
+                    // null = the automatic mode (the only documented one). A value is the
+                    // deprecated migration escape hatch (e.g. NEARBY to reach 0.5.2 phones).
+                    transportFromWire(offlineTransport)?.let { applyMigrationTransport(this, it) }
+                    bluetoothMaxFileBytes?.let { setBluetoothMaxFileBytes(it) }
                 }
                 .build()
 
-            Log.i(TAG, "SDK built deviceId='$name' serviceId='${serviceId ?: "<default>"}' mode=$mode autoDisconnect=$autoDisconnectAfterTransfer")
+            val integration = HopcastSDK.integrationError
+            if (integration != null) {
+                // No silent fallback: the engine does not exist until the integration is fixed.
+                Log.e(TAG, "SDK NOT started, integration incomplete: ${integration.message}")
+            } else {
+                Log.i(TAG, "SDK built deviceId='$name' serviceId='${serviceId ?: "<default>"}' mode=$mode transport=${HopcastSDK.offlineTransport}")
+            }
             builtMode = mode
+            keepSharingInBackground = keepInBackground
+            effectiveTransport = HopcastSDK.offlineTransport
             HopcastSDK.setDeviceDiscoveryListener(discoveryListener)
+            HopcastSDK.setPeerLinksListener(peerLinksListener, TRANSFER_TAG)
+            HopcastSDK.setPendingPayloadListener(pendingPayloadListener, TRANSFER_TAG)
+            HopcastSDK.setOnAppBytesReceivedListener(appBytesListener, TRANSFER_TAG)
             HopcastSDK.setTransferListener(transferListener, TRANSFER_TAG)
             // No-op natively in OFFLINE_ONLY (no online subsystem).
             HopcastSDK.setOnlineEventListener(onlineListener, TRANSFER_TAG)
@@ -196,8 +283,10 @@ object HopcastBridge {
             }
             // Keep the radios on in the background while online mode is enabled: the
             // receiving side of an orchestrated transfer must stay reachable.
+            // keepSharingInBackground (0.6.0): the app runs a connectedDevice foreground
+            // service and wants Bluetooth links / discovery in the background.
             override fun onStop(owner: LifecycleOwner) {
-                if (builtMode != Mode.ONLINE_ONLY && !onlineEnabled) stopSharing()
+                if (builtMode != Mode.ONLINE_ONLY && !onlineEnabled && !keepSharingInBackground) stopSharing()
             }
         }
         lifecycleObserver = observer
@@ -288,13 +377,45 @@ object HopcastBridge {
 
     fun getRequiredPermissions(): List<String> = HopcastSDK.getRequiredPermissions()
 
+    /** Runtime permissions the user has not granted yet (empty = all granted). */
+    fun getMissingPermissions(): List<String> = HopcastSDK.getMissingPermissions()
+
+    /** `{message, missing: [...]}` or `null` when the integration is complete / not built. */
+    fun integrationErrorMap(): Map<String, Any?>? {
+        if (!built) return null
+        val e = HopcastSDK.integrationError ?: return null
+        return mapOf("message" to e.message, "missing" to e.missing.map { requirementToMap(it) })
+    }
+
+    private fun requirementToMap(r: IntegrationRequirement): Map<String, Any?> = when (r) {
+        is IntegrationRequirement.ManifestPermission ->
+            mapOf("kind" to "manifestPermission", "name" to r.permission, "description" to r.toString())
+        is IntegrationRequirement.ForegroundService ->
+            mapOf("kind" to "foregroundService", "name" to r.service, "type" to r.type, "description" to r.toString())
+        is IntegrationRequirement.MinApiLevel ->
+            mapOf("kind" to "minApiLevel", "required" to r.required, "actual" to r.actual, "description" to r.toString())
+    }
+
+    /** The deprecated `setOfflineTransport` (migration escape hatch only). */
+    @Suppress("DEPRECATION")
+    private fun applyMigrationTransport(builder: HopcastSDK.Builder, transport: OfflineTransport) {
+        Log.w(TAG, "deprecated offlineTransport $transport (migration escape hatch) in use")
+        builder.setOfflineTransport(transport)
+    }
+
     @Volatile private var sharing = false
 
     fun startSharing() {
         Log.i(TAG, "startSharing called (built=$built, sharing=$sharing)")
         if (!built) return
         sharing = true
-        // Always restart a fresh session (stop -> start): this recovers a discovery
+        // Bluetooth transports: links are long-lived and discovery does not stall the way
+        // Nearby does — a stop would drop every link. startSharing is idempotent.
+        if (effectiveTransport != null && effectiveTransport != OfflineTransport.NEARBY) {
+            HopcastSDK.startSharing(null)
+            return
+        }
+        // NEARBY: always restart a fresh session (stop -> start): this recovers a discovery
         // session that stalled (neighbour list stuck at 0 after churn).
         try {
             HopcastSDK.stopSharing()
@@ -321,6 +442,44 @@ object HopcastBridge {
         return HopcastSDK.sendFiles(endpointIds, files, metadata)
     }
 
+    /**
+     * Typed send (0.6.0). Returns `{transferId}` or `{refusal}` (camelCase reason). No file
+     * filtering here: the SDK itself refuses with SOURCE_UNREADABLE.
+     */
+    fun trySendFiles(
+        endpointIds: List<String>,
+        filePaths: List<String>,
+        metadata: ByteArray?,
+        disconnectAfterTransfer: Boolean?,
+    ): Map<String, Any?> {
+        if (!built) return mapOf("refusal" to "notReady")
+        val result = HopcastSDK.trySendFiles(endpointIds, filePaths.map { File(it) }, metadata, disconnectAfterTransfer)
+        return when (result) {
+            is SendFilesResult.Started -> mapOf("transferId" to result.transferId)
+            is SendFilesResult.Refused -> mapOf("refusal" to camel(result.reason.name))
+        }
+    }
+
+    fun cancelTransfer(transferId: String) {
+        if (built) HopcastSDK.cancelTransfer(transferId)
+    }
+
+    fun sendBytes(endpointIds: List<String>, bytes: ByteArray): Boolean =
+        built && HopcastSDK.sendBytes(endpointIds, bytes)
+
+    fun peerInfo(endpointId: String): Map<String, Any?>? =
+        if (built) HopcastSDK.peerInfo(endpointId)?.let { infoToMap(it) } else null
+
+    fun connectedPeers(): List<Map<String, String>> =
+        if (built) HopcastSDK.connectedPeers.map { mapOf("endpointId" to it.endpointId, "displayName" to it.displayName) }
+        else emptyList()
+
+    fun inviteNeighbors(endpointIds: List<String>) {
+        if (built && endpointIds.isNotEmpty()) HopcastSDK.inviteNeighbors(endpointIds)
+    }
+
+    fun offlineTransportWire(): String? = if (built) transportToWire(HopcastSDK.offlineTransport) else null
+
     fun acceptTransfer(transferId: String) {
         if (built) HopcastSDK.acceptTransfer(transferId)
     }
@@ -335,6 +494,9 @@ object HopcastBridge {
         }
         lifecycleObserver = null
         if (built) {
+            HopcastSDK.removePeerLinksListener(TRANSFER_TAG)
+            HopcastSDK.removePendingPayloadListener(TRANSFER_TAG)
+            HopcastSDK.removeOnAppBytesReceivedListener(TRANSFER_TAG)
             HopcastSDK.removeTransferListener(TRANSFER_TAG)
             HopcastSDK.removeOnlineEventListener(TRANSFER_TAG)
             HopcastSDK.removeTransferHandoffListener(TRANSFER_TAG)
@@ -345,6 +507,10 @@ object HopcastBridge {
         sharing = false
         onlineEnabled = false
         builtMode = Mode.OFFLINE_ONLY
+        effectiveTransport = null
+        keepSharingInBackground = false
+        lastNeighborList = emptyList()
+        lastPeers = emptyList()
     }
 
     // --- EventSink wiring (called by HopcastPlugin) ---
@@ -360,6 +526,93 @@ object HopcastBridge {
 
     fun setTransfersSink(sink: EventChannel.EventSink?) {
         transfersSink = sink
+    }
+
+    fun setPeersSink(sink: EventChannel.EventSink?) {
+        peersSink = sink
+        if (sink != null && lastPeers.isNotEmpty()) {
+            val snapshot = lastPeers
+            main.post { sink.success(snapshot) }
+        }
+    }
+
+    fun setAppBytesSink(sink: EventChannel.EventSink?) {
+        appBytesSink = sink
+    }
+
+    fun setPendingPayloadsSink(sink: EventChannel.EventSink?) {
+        pendingSink = sink
+    }
+
+    fun setOutgoingPendingPayloadsSink(sink: EventChannel.EventSink?) {
+        outgoingPendingSink = sink
+    }
+
+    /** Recomputes the peers snapshot (neighbours + current PeerInfo) and emits it. */
+    private fun emitPeers() {
+        main.post {
+            val snapshot = lastNeighborList.map { n ->
+                mapOf<String, Any?>(
+                    "endpointId" to n.endpointId,
+                    "displayName" to n.displayName,
+                    "info" to (if (built) HopcastSDK.peerInfo(n.endpointId)?.let { infoToMap(it) } else null),
+                )
+            }
+            lastPeers = snapshot
+            peersSink?.success(snapshot)
+        }
+    }
+
+    private fun infoToMap(info: PeerInfo): Map<String, Any?> = mapOf(
+        "platform" to info.platform.name.lowercase(),
+        "links" to info.links.map { it.name.lowercase() },
+        "wifiCapabilities" to info.wifiCapabilities.toList(),
+        "maxFileBytes" to info.maxFileBytes,
+        "isForeground" to info.isForeground,
+        "canUpgradeToWifi" to info.canUpgradeToWifi,
+        "alias" to info.alias,
+    )
+
+    private fun pendingToMap(p: PendingPayload): Map<String, Any?> = mapOf(
+        "transferId" to p.transferId,
+        "sender" to mapOf("endpointId" to p.sender.endpointId, "displayName" to p.sender.displayName),
+        "totalBytes" to p.totalBytes,
+        "fileCount" to p.fileCount,
+        "mimeType" to p.mimeType,
+        "customMetadata" to p.customMetadata,
+        "preferredWifi" to p.preferredWifi,
+        "expiresAtMs" to p.expiresAtMs,
+        "upgrade" to camel(p.upgrade.name),
+    )
+
+    /**
+     * Dart wire value -> Android migration transport; `null` = the automatic mode
+     * (`bluetoothAndWifi`, the SDK default) or an iOS-only value.
+     */
+    private fun transportFromWire(wire: String?): OfflineTransport? = when (wire) {
+        "bluetoothAndWifi" -> null
+        "bluetooth" -> OfflineTransport.BLE
+        "androidBleWifiAware" -> OfflineTransport.BLE_WIFI_AWARE
+        "androidNearby" -> OfflineTransport.NEARBY
+        null -> null
+        else -> {
+            Log.i(TAG, "offlineTransport '$wire' is not an Android transport: SDK default kept")
+            null
+        }
+    }
+
+    private fun transportToWire(t: OfflineTransport): String = when (t) {
+        OfflineTransport.BLE_WIFI_DIRECT -> "bluetoothAndWifi"
+        OfflineTransport.BLE -> "bluetooth"
+        OfflineTransport.BLE_WIFI_AWARE -> "androidBleWifiAware"
+        OfflineTransport.NEARBY -> "androidNearby"
+    }
+
+    /** `PEER_DISCONNECTED` -> `peerDisconnected` (the cross-platform wire form). */
+    private fun camel(upperSnake: String): String {
+        val parts = upperSnake.lowercase().split('_').filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return ""
+        return parts.first() + parts.drop(1).joinToString("") { it.replaceFirstChar(Char::uppercaseChar) }
     }
 
     private fun emitTransfer(map: Map<String, Any?>) {
@@ -413,6 +666,7 @@ object HopcastBridge {
                 base["bytesTransferred"] = event.bytesTransferred
                 base["totalBytes"] = event.totalBytes
                 base["peerName"] = event.peer.displayName
+                base["endpointId"] = event.peer.endpointId
             }
             is TransferEvent.FileProgress -> {
                 base["type"] = "fileProgress"
@@ -420,6 +674,7 @@ object HopcastBridge {
                 base["bytesTransferred"] = event.bytesTransferred
                 base["totalBytes"] = event.totalBytes
                 base["peerName"] = event.peer.displayName
+                base["endpointId"] = event.peer.endpointId
             }
             is TransferEvent.FileCompleted -> {
                 base["type"] = "fileCompleted"
@@ -428,17 +683,22 @@ object HopcastBridge {
                 base["fileIndex"] = event.fileIndex
                 base["fileTotal"] = event.fileTotal
                 base["peerName"] = event.peer.displayName
+                base["endpointId"] = event.peer.endpointId
             }
             is TransferEvent.FileFailed -> {
                 base["type"] = "fileFailed"
                 base["fileName"] = event.file.name
                 base["reason"] = event.reason.name
+                base["reasonCode"] = camel(event.reason.name)
                 base["peerName"] = event.peer.displayName
+                base["endpointId"] = event.peer.endpointId
             }
             is TransferEvent.TransferFailed -> {
                 base["type"] = "transferFailed"
                 base["reason"] = event.reason.name
+                base["reasonCode"] = camel(event.reason.name)
                 base["peerName"] = event.peer.displayName
+                base["endpointId"] = event.peer.endpointId
             }
             is TransferEvent.BulkSendFinished -> {
                 base["type"] = "bulkFinished"
@@ -447,6 +707,7 @@ object HopcastBridge {
                         "peerName" to it.peer.displayName,
                         "status" to it.status.name,
                         "reason" to it.errorReason?.name,
+                        "reasonCode" to it.errorReason?.name?.let { n -> camel(n) },
                     )
                 }
             }

@@ -1,6 +1,6 @@
 import Flutter
 import UIKit
-import HopcastSDKKit
+import HopcastKit
 
 /// Flutter plugin (iOS) exposing the Hopcast bridge through one MethodChannel and two
 /// EventChannels (discovered neighbours + transfer events). Mirrors EXACTLY the
@@ -9,9 +9,15 @@ import HopcastSDKKit
 ///   MethodChannel  "hopcast/methods"
 ///   EventChannel   "hopcast/neighbors"   -> [ {endpointId, displayName} ]
 ///   EventChannel   "hopcast/transfers"   -> typed maps ("type": invitation, transferProgress…)
+///   (+ peers, appBytes, pendingPayloads, outgoingPendingPayloads, online, handoffs)
 ///
 /// Auto-registered by the Flutter plugin loader (the pubspec declares
 /// `ios: pluginClass: HopcastPlugin`) — nothing to add in the host `AppDelegate`.
+///
+/// Early build (0.6.0-rc2): iOS may relaunch the app in the background for a Bluetooth event
+/// (CoreBluetooth state restoration); the SDK must then exist before `didFinishLaunching`
+/// returns, long before Dart runs. `HopcastEarlyBuild` (see `HopcastEarlyLoad.m`) rebuilds the
+/// SDK from the configuration of the last successful Dart `build()` at that point, by itself.
 public class HopcastPlugin: NSObject, FlutterPlugin {
 
     private static let methods = "hopcast/methods"
@@ -19,11 +25,16 @@ public class HopcastPlugin: NSObject, FlutterPlugin {
     private static let transfers = "hopcast/transfers"
     private static let online = "hopcast/online"
     private static let handoffs = "hopcast/handoffs"
-
-    private static let defaultDeviceId = "HopcastDevice"
-    private static let defaultServiceId = "hopcast"
+    private static let peers = "hopcast/peers"
+    private static let appBytes = "hopcast/appBytes"
+    private static let pendingPayloads = "hopcast/pendingPayloads"
+    private static let outgoingPendingPayloads = "hopcast/outgoingPendingPayloads"
 
     public static func register(with registrar: FlutterPluginRegistrar) {
+        // Classic templates register plugins inside didFinishLaunching: build early from here
+        // too (idempotent; the didFinishLaunching notification covers the scene / implicit
+        // engine templates, where registration may happen later or not at all in background).
+        HopcastEarlyBuild.runIfNeeded()
         let messenger = registrar.messenger()
 
         let instance = HopcastPlugin()
@@ -41,6 +52,17 @@ public class HopcastPlugin: NSObject, FlutterPlugin {
 
         let handoffsChannel = FlutterEventChannel(name: handoffs, binaryMessenger: messenger)
         handoffsChannel.setStreamHandler(HandoffsStreamHandler())
+
+        // 0.6.0
+        FlutterEventChannel(name: peers, binaryMessenger: messenger)
+            .setStreamHandler(SinkStreamHandler { HopcastBridge.shared.setPeersSink($0) })
+        FlutterEventChannel(name: appBytes, binaryMessenger: messenger)
+            .setStreamHandler(SinkStreamHandler { HopcastBridge.shared.setAppBytesSink($0) })
+        FlutterEventChannel(name: pendingPayloads, binaryMessenger: messenger)
+            .setStreamHandler(SinkStreamHandler { HopcastBridge.shared.setPendingPayloadsSink($0) })
+        // 0.6.0-rc2
+        FlutterEventChannel(name: outgoingPendingPayloads, binaryMessenger: messenger)
+            .setStreamHandler(SinkStreamHandler { HopcastBridge.shared.setOutgoingPendingPayloadsSink($0) })
     }
 
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -49,27 +71,24 @@ public class HopcastPlugin: NSObject, FlutterPlugin {
 
         switch call.method {
         case "build":
-            let deviceId = (args?["deviceId"] as? String) ?? HopcastPlugin.defaultDeviceId
-            // serviceId MUST match the NSBonjourServices entries in the host Info.plist.
-            let serviceId = (args?["serviceId"] as? String) ?? HopcastPlugin.defaultServiceId
-            let mode: Mode
-            switch args?["mode"] as? String {
-            case "onlineOnly": mode = .onlineOnly
-            case "hybrid": mode = .hybrid
-            default: mode = .offlineOnly
-            }
-            var onlineConfig: OnlineConfig?
-            if let m = args?["onlineConfig"] as? [String: Any] {
-                let broker = (m["brokerUrl"] as? String).flatMap { $0.isEmpty ? nil : URL(string: $0) }
-                onlineConfig = OnlineConfig(
-                    brokerUrl: broker ?? OnlineConfig.defaultBrokerUrl,
-                    isSecondaryFcm: (m["isSecondaryFcm"] as? Bool) ?? true,
-                    runAsService: (m["runAsService"] as? Bool) ?? false)
-            }
-            // "autoDisconnectAfterTransfer" is Android-only and deliberately ignored: the
-            // MultipeerConnectivity session already stays open until stopSharing/release.
-            bridge.build(deviceId: deviceId, serviceId: serviceId, mode: mode, onlineConfig: onlineConfig)
-            result(true)
+            // serviceId MUST match the NSBonjourServices entry (_<serviceId>._tcp) in the host
+            // Info.plist. "autoDisconnectAfterTransfer" and "keepSharingInBackground" are
+            // Android-only and deliberately ignored: iOS links stay open until
+            // stopSharing/release, and background Bluetooth comes from the Info.plist
+            // background modes.
+            let config = HopcastBuildConfig(dartArgs: args ?? [:])
+            bridge.buildFromDart(config)
+            var answer: [String: Any] = [:]
+            if let error = bridge.integrationErrorMap() { answer["integrationError"] = error }
+            result(answer)
+
+        case "integrationError":
+            result(bridge.integrationErrorMap())
+
+        case "getMissingPermissions":
+            // iOS has no runtime permission to request: the system prompts for Bluetooth and
+            // Local Network on first use. Missing Info.plist keys are integration errors.
+            result([String]())
 
         case "provision":
             guard let sdkKey = args?["sdkKey"] as? String, !sdkKey.isEmpty,
@@ -149,9 +168,8 @@ public class HopcastPlugin: NSObject, FlutterPlugin {
             result(bridge.getRequiredPermissions())
 
         case "requestPermissions":
-            // iOS has no API to explicitly request/check the "Local Network" permission:
-            // the system prompt appears on the first Bonjour discovery (startSharing).
-            // Best-effort: true (Dart then proceeds to build + startSharing).
+            // iOS has no API to explicitly request the Bluetooth / "Local Network" permissions:
+            // the system prompts on first use (startSharing). Best-effort: true.
             result(true)
 
         case "startSharing":
@@ -178,6 +196,36 @@ public class HopcastPlugin: NSObject, FlutterPlugin {
         case "rejectTransfer":
             if let id = args?["transferId"] as? String { bridge.rejectTransfer(id) }
             result(nil)
+
+        case "trySendFiles":
+            let metadata = (args?["metadata"] as? String).flatMap { $0.data(using: .utf8) }
+            // "disconnectAfterTransfer" is Android-only and deliberately ignored.
+            bridge.trySendFiles(
+                endpointIds: (args?["endpointIds"] as? [String]) ?? [],
+                filePaths: (args?["filePaths"] as? [String]) ?? [],
+                metadata: metadata
+            ) { r in result(r) }
+
+        case "cancelTransfer":
+            if let id = args?["transferId"] as? String { bridge.cancelTransfer(id) }
+            result(nil)
+
+        case "sendBytes":
+            let bytes = (args?["bytes"] as? FlutterStandardTypedData)?.data ?? Data()
+            result(bridge.sendBytes(endpointIds: (args?["endpointIds"] as? [String]) ?? [], bytes: bytes))
+
+        case "inviteNeighbors":
+            bridge.inviteNeighbors((args?["endpointIds"] as? [String]) ?? [])
+            result(nil)
+
+        case "peerInfo":
+            result((args?["endpointId"] as? String).flatMap { bridge.peerInfo(endpointId: $0) })
+
+        case "connectedPeers":
+            result(bridge.connectedPeers())
+
+        case "getOfflineTransport":
+            result(bridge.offlineTransportWire())
 
         case "release":
             bridge.release()
@@ -250,6 +298,20 @@ private class TransfersStreamHandler: NSObject, FlutterStreamHandler {
     }
     func onCancel(withArguments arguments: Any?) -> FlutterError? {
         HopcastBridge.shared.setTransfersSink(nil)
+        return nil
+    }
+}
+
+/// Generic stream handler that hands the sink to the bridge (0.6.0 channels).
+private class SinkStreamHandler: NSObject, FlutterStreamHandler {
+    private let attach: (FlutterEventSink?) -> Void
+    init(_ attach: @escaping (FlutterEventSink?) -> Void) { self.attach = attach }
+    func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+        attach(events)
+        return nil
+    }
+    func onCancel(withArguments arguments: Any?) -> FlutterError? {
+        attach(nil)
         return nil
     }
 }

@@ -1,10 +1,10 @@
 name: hopcast_flutter
 description: >-
   Hopcast device-to-device (D2D) file sharing for Flutter (Android + iOS). The
-  proprietary core ships as hardened binaries bundled with this package
-  (an Android AAR and an iOS XCFramework); consumers only see the thin, typed
-  Dart/Kotlin/Swift glue.
-version: 0.4.1
+  proprietary core ships as hardened binaries (an Android AAR from Maven, an
+  iOS XCFramework vendored in this package); consumers only see the thin,
+  typed Dart/Kotlin/Swift glue.
+version: 0.6.0
 publish_to: none
 
 environment:
