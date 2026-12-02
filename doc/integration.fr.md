@@ -7,7 +7,7 @@ Pour la surface complète de l'API, voir [api.fr.md](api.fr.md) ; pour le compor
 à chaque plateforme, voir [platform_notes.fr.md](platform_notes.fr.md). Version anglaise :
 [integration.md](integration.md).
 
-**Il n'y a pas de transport à choisir.** Les SDK natifs 0.6.0 fonctionnent dans un seul mode
+**Il n'y a pas de transport à choisir.** Les SDK natifs (0.6.0+, actuellement 0.7.2) fonctionnent dans un seul mode
 automatique : Bluetooth LE pour la découverte, le réveil, les messages et les petits fichiers, et un
 basculement silencieux vers le Wi-Fi pair-à-pair pour les gros fichiers entre téléphones de la même
 plateforme (iPhone : Network.framework / AWDL ; Android : Wi-Fi Direct, Wi-Fi Aware
@@ -59,7 +59,7 @@ dependencies:
   hopcast_flutter:
     git:
       url: https://github.com/Hopcast/hopcast-sdk-flutter
-      ref: 0.6.0   # tag de release
+      ref: 0.7.2   # tag de release
 ```
 
 ```bash
@@ -246,7 +246,7 @@ refuse `startForeground(connectedDevice)`). Le plugin ne le démarre pas
 
 ### 2.5 L'AAR natif (Maven)
 
-Depuis la 0.6.0, le SDK (`fr.hopcast:sdk-hopcast-android:0.6.0`, binaire uniquement, durci
+Depuis la 0.6.0, le SDK (`fr.hopcast:sdk-hopcast-android:0.7.2`, binaire uniquement, durci
 par R8) est résolu depuis le **dépôt Maven statique public**
 `https://raw.githubusercontent.com/Hopcast/hopcast-sdk-android/main/maven`. Le
 plugin injecte ce dépôt (restreint au groupe `fr.hopcast`) dans
@@ -332,7 +332,7 @@ de lui-même à partir de la configuration du dernier `build()` réussi (voir
 
 ### 3.3 Le XCFramework (HopcastKit)
 
-Le SDK est le binaire public `HopcastKit.xcframework` 0.6.0 (slices appareil + simulateur,
+Le SDK est le binaire public `HopcastKit.xcframework` 0.7.2 (slices appareil + simulateur,
 library evolution, iOS 14+), embarqué par le podspec du plugin depuis
 `ios/Frameworks/` — rien à déclarer. Dans le package publié, il est déjà
 en place. (Le plugin ≤ 0.4.x embarquait un `HopcastSDKKit` construit en privé ; le
@@ -482,7 +482,7 @@ se dégrade en « pas de push ».
 
 ### Depuis le plugin 0.4.x
 
-1. Passez la dépendance à `ref: 0.6.0`. L'API Dart 0.4.x compile toujours.
+1. Passez la dépendance à `ref: 0.7.2`. L'API Dart 0.4.x compile toujours.
 2. **Ajoutez les exigences du §R** : les cinq entrées `Info.plist` iOS (la 0.4.x
    n'exigeait que celles du réseau local) et, sur Android, le service de premier plan
    `connectedDevice` (§2.4b) ; montez le `minSdk` de l'application à 26. Sans elles, le

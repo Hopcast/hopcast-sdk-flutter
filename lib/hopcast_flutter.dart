@@ -22,6 +22,7 @@ import 'src/hopcast_neighbor.dart';
 import 'src/hopcast_offline_transport.dart';
 import 'src/hopcast_online.dart';
 import 'src/hopcast_peer.dart';
+import 'src/hopcast_sdk_disabled.dart';
 import 'src/hopcast_send.dart';
 import 'src/hopcast_transfer_event.dart';
 import 'src/hopcast_transfer_handoff.dart';
@@ -32,12 +33,13 @@ export 'src/hopcast_neighbor.dart';
 export 'src/hopcast_offline_transport.dart';
 export 'src/hopcast_online.dart';
 export 'src/hopcast_peer.dart';
+export 'src/hopcast_sdk_disabled.dart';
 export 'src/hopcast_send.dart';
 export 'src/hopcast_transfer_event.dart';
 export 'src/hopcast_transfer_handoff.dart';
 
 /// Version of this package.
-const String kHopcastFlutterVersion = '0.6.0';
+const String kHopcastFlutterVersion = '0.7.2';
 
 /// Default Bluetooth file cap of the native SDKs (256 KiB, sum of the files
 /// of one send). See [HopcastFlutter.build] `bluetoothMaxFileBytes`.
@@ -67,6 +69,7 @@ const String kHopcastDefaultServiceId = 'hopcast';
 /// * `EventChannel("hopcast/peers")` — neighbour snapshots with capabilities
 /// * `EventChannel("hopcast/appBytes")` — small app messages ([sendBytes])
 /// * `EventChannel("hopcast/pendingPayloads")` — Bluetooth wake notices
+/// * `EventChannel("hopcast/sdkDisabled")` — kill switch (revoked SDK key)
 /// * `EventChannel("hopcast/outgoingPendingPayloads")` — sends waiting for Wi-Fi
 ///
 /// The same Dart API drives both platforms, in **one automatic mode**: the
@@ -124,6 +127,8 @@ class HopcastFlutter {
       EventChannel('hopcast/pendingPayloads');
   static const EventChannel _outgoingPendingPayloadsChannel =
       EventChannel('hopcast/outgoingPendingPayloads');
+  static const EventChannel _sdkDisabledChannel =
+      EventChannel('hopcast/sdkDisabled');
 
   Stream<List<HopcastPeer>>? _peers;
   Stream<HopcastAppBytes>? _appBytes;
@@ -133,6 +138,7 @@ class HopcastFlutter {
   Stream<Map<dynamic, dynamic>>? _transfers;
   Stream<HopcastOnlineEvent>? _online;
   Stream<HopcastTransferHandoff>? _handoffs;
+  Stream<HopcastSdkDisabledReason>? _sdkDisabled;
 
   /// Stream of the current set of nearby devices.
   ///
@@ -240,6 +246,37 @@ class HopcastFlutter {
         .where((e) => e is Map)
         .map((e) => HopcastTransferHandoff.fromMap(e as Map));
   }
+
+  /// Kill switch (since 0.7.2): emits **once** when the native SDK shuts
+  /// itself down for good — today only [HopcastSdkDisabledReason.sdkKeyRevoked]
+  /// (the tenant revoked the SDK key: `403 {"error":"sdk key revoked"}` on the
+  /// token refresh).
+  ///
+  /// From then on Hopcast is a silent no-op: no cloud session, no
+  /// device-to-device, no reporting; every call completes without effect and
+  /// [provision] throws [HopcastIdentityError.sdkDisabled] with the same key.
+  /// Log it or hide the sharing features; nothing else to do. A build shipping
+  /// a new SDK key brings the SDK back through [provision].
+  ///
+  /// The native side keeps a notification that fires before Dart listens and
+  /// replays it to the first listener. At a later launch the SDK starts
+  /// already disabled and nothing is emitted: read [isDisabled].
+  ///
+  /// ```dart
+  /// hopcast.sdkDisabled.listen((reason) => log('Hopcast disabled: $reason'));
+  /// ```
+  Stream<HopcastSdkDisabledReason> get sdkDisabled {
+    return _sdkDisabled ??= _sdkDisabledChannel
+        .receiveBroadcastStream()
+        .map(HopcastSdkDisabledReason.fromEvent);
+  }
+
+  /// `true` once the backend revoked the SDK key this build uses (see
+  /// [sdkDisabled]). Persisted across launches; only a [provision] with a
+  /// **new** SDK key brings the SDK back. Since 0.7.2. On Android this
+  /// requires [build] to have been called first (`false` before).
+  Future<bool> isDisabled() async =>
+      await _methods.invokeMethod<bool>('isDisabled') ?? false;
 
   /// Builds the native SDK. **Idempotent** — a single native instance exists per
   /// process; a second call is a no-op until [release] (configuration changes
@@ -467,7 +504,14 @@ class HopcastFlutter {
   /// Throws a [HopcastIdentityException] (a [PlatformException] with
   /// `code: "PROVISION_FAILED"`, or `"NOT_BUILT"` if called before [build])
   /// whose [HopcastIdentityException.error] tells `server` (with
-  /// `statusCode`), `invalidResponse`, `transport`… apart.
+  /// `statusCode`), `invalidResponse`, `transport`… apart, and
+  /// [HopcastIdentityError.sdkDisabled] when the SDK key was revoked (since
+  /// 0.7.2, see [sdkDisabled]).
+  ///
+  /// Call it at every launch while [isProvisioned] is `false`: no network
+  /// call when already provisioned or disabled for the same key, and it is
+  /// this call, with the new key of a new build, that brings a disabled SDK
+  /// back.
   Future<void> provision({
     required String sdkKey,
     required String userId,
@@ -669,10 +713,14 @@ class HopcastFlutter {
   /// (same platform), the send is started and **waits for Wi-Fi**: the sender
   /// gets [outgoingPendingPayloads], the receiver [pendingPayloads].
   ///
-  /// Neighbors are linked automatically over Bluetooth, so the call is
-  /// normally immediate; recipients not connected yet are invited first (the
-  /// call then resolves once they are connected, or after a bounded wait,
-  /// ~25 s on iOS).
+  /// The call returns immediately on both platforms. Neighbors are linked
+  /// automatically over Bluetooth; since native 0.7.2 (plugin 0.7.2) a
+  /// recipient that is discovered but not linked yet is connected by the
+  /// SDK itself: the send is started, waits for that link (≤ 25 s), and if
+  /// it does not come up that recipient gets a `transferFailed` with
+  /// [HopcastTransferErrorReason.connectionTimeout]. The send is refused with
+  /// [HopcastSendRefusalReason.noConnectedRecipient] only when no recipient
+  /// is connected or known.
   ///
   /// [metadata] is delivered to the receiver in the `invitation` event
   /// (`meta`). [disconnectAfterTransfer] is **Android only** (`null` keeps the
@@ -707,7 +755,8 @@ class HopcastFlutter {
       _methods.invokeMethod('cancelTransfer', {'transferId': transferId});
 
   /// Asks [endpointIds] for a connection (the automatic mode links neighbors
-  /// over Bluetooth by itself and [trySendFiles] invites on its own; needed
+  /// over Bluetooth by itself and [trySendFiles] connects to
+  /// discovered-not-linked recipients on its own since 0.7.2; needed
   /// before [sendBytes] only with a deprecated migration transport). Connections are auto-accepted on the
   /// other side. Since 0.6.0.
   Future<void> inviteNeighbors(List<String> endpointIds) =>

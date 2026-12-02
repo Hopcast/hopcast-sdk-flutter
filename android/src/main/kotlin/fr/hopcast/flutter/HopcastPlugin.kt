@@ -35,6 +35,7 @@ class HopcastPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
         const val APP_BYTES = "hopcast/appBytes"
         const val PENDING_PAYLOADS = "hopcast/pendingPayloads"
         const val OUTGOING_PENDING_PAYLOADS = "hopcast/outgoingPendingPayloads"
+        const val SDK_DISABLED = "hopcast/sdkDisabled"
         const val PERMISSION_REQUEST_CODE = 4731
         const val DEFAULT_DEVICE_ID = "HopcastDevice"
     }
@@ -49,6 +50,7 @@ class HopcastPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
     private lateinit var appBytesChannel: EventChannel
     private lateinit var pendingPayloadsChannel: EventChannel
     private lateinit var outgoingPendingPayloadsChannel: EventChannel
+    private lateinit var sdkDisabledChannel: EventChannel
 
     private var activity: Activity? = null
     private var activityBinding: ActivityPluginBinding? = null
@@ -118,6 +120,8 @@ class HopcastPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
         // 0.6.0-rc2
         outgoingPendingPayloadsChannel =
             sinkChannel(binding, OUTGOING_PENDING_PAYLOADS, HopcastBridge::setOutgoingPendingPayloadsSink)
+        // 0.7.2 — kill switch
+        sdkDisabledChannel = sinkChannel(binding, SDK_DISABLED, HopcastBridge::setSdkDisabledSink)
     }
 
     /** EventChannel whose sink is handed to [attach] on listen and cleared on cancel. */
@@ -142,6 +146,7 @@ class HopcastPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
         appBytesChannel.setStreamHandler(null)
         pendingPayloadsChannel.setStreamHandler(null)
         outgoingPendingPayloadsChannel.setStreamHandler(null)
+        sdkDisabledChannel.setStreamHandler(null)
     }
 
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
@@ -233,6 +238,7 @@ class HopcastPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
                 }
             }
             "isProvisioned" -> result.success(HopcastBridge.isProvisioned())
+            "isDisabled" -> result.success(HopcastBridge.isDisabled())
             "clearIdentity" -> { HopcastBridge.clearIdentity(); result.success(null) }
             "deviceUuid" -> result.success(HopcastBridge.deviceUuid())
             "getMode" -> result.success(HopcastBridge.modeName())
@@ -328,6 +334,7 @@ class HopcastPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHand
         is HopcastIdentityException.Server -> mapOf("kind" to "server", "statusCode" to e.statusCode)
         is HopcastIdentityException.InvalidResponse -> mapOf("kind" to "invalidResponse")
         is HopcastIdentityException.NotProvisioned -> mapOf("kind" to "notProvisioned")
+        is HopcastIdentityException.SdkDisabled -> mapOf("kind" to "sdkDisabled")
         is java.io.IOException -> mapOf("kind" to "transport")
         is IllegalStateException -> mapOf("kind" to "notBuilt")
         else -> mapOf("kind" to "unknown")

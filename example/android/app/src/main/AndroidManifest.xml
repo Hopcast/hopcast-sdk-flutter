@@ -25,7 +25,7 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
-        <!-- Hopcast 0.6.0 requirement (checked by build()): a foreground
+        <!-- Hopcast 0.6.0+ requirement (checked by build()): a foreground
              service of type connectedDevice keeps Bluetooth links, scan and
              advertising alive in the background / Doze. Declare the SDK's
              HopcastService (or give your own foreground service this type).

@@ -18,7 +18,7 @@ Constantes de premier niveau :
 | Constante | Valeur | Notes |
 |---|---|---|
 | `kHopcastDefaultServiceId` | `'hopcast'` | Espace de noms de découverte par défaut — à surcharger par app. |
-| `kHopcastFlutterVersion` | `'0.6.0'` | Version du package. |
+| `kHopcastFlutterVersion` | `'0.7.2'` | Version du package. |
 | `kHopcastDefaultBluetoothMaxFileBytes` | `262144` | Plafond Bluetooth natif par défaut (256 Kio par envoi). |
 | `kHopcastMaxBluetoothMaxFileBytes` | `2097152` | Borne supérieure de `build(bluetoothMaxFileBytes:)`. |
 | `kHopcastMaxAppBytes` | `24000` | Plus grande charge utile de `sendBytes`. |
@@ -36,6 +36,7 @@ Constantes de premier niveau :
 | `Future<HopcastIntegrationException?> integrationError()` | **0.6.0.** Exigences d'intégration manquantes détectées par le dernier `build`, ou `null`. |
 | `Future<void> provision({required String sdkKey, required String userId})` | **Enrôlement en ligne unique de l'appareil** — à appeler après `build`, typiquement juste après la connexion à votre app. Persiste l'identité de l'appareil dans le stockage sécurisé de la plateforme (Keystore/Keychain) ; elle reste ensuite valide hors ligne indéfiniment et sert aux modes hors ligne comme en ligne. **Idempotent** : réussit immédiatement sans réseau tant qu'une identité existe. Tant qu'il n'a pas réussi une fois, le SDK est **inerte**. Lève `HopcastIdentityException` (une `PlatformException`, code `PROVISION_FAILED` / `NOT_BUILT`), ou `PlatformException` `BAD_ARGS`. |
 | `Future<bool> isProvisioned()` | Indique si une identité d'appareil est déjà persistée. `false` ⇒ appeler `provision` (une fois, en ligne). |
+| `Future<bool> isDisabled()` | **0.7.2.** `true` une fois la clé SDK de ce build révoquée par le backend (kill switch, voir `sdkDisabled`). Persisté d'un lancement à l'autre ; seul un `provision` avec une **nouvelle** clé SDK réactive le SDK. Android : `false` avant `build`. |
 | `Future<void> clearIdentity()` | Supprime l'identité persistée — le SDK redevient inerte jusqu'au prochain `provision`. La séquence `clearIdentity()` → `provision(…)` ré-enrôle sous un autre `sdkKey`/`userId` sur les deux plateformes. |
 | `Future<String> deviceUuid()` | `device_id` attribué par le backend (`"unknown"` tant que non provisionné). |
 | `Future<HopcastMode> mode()` | Mode avec lequel le SDK a été construit. |
@@ -63,6 +64,7 @@ Constantes de premier niveau :
 | `Stream<HopcastAppBytes> appBytes` | 0.6.0 — petits messages des pairs (`EventChannel("hopcast/appBytes")`). |
 | `Stream<HopcastPendingPayload> pendingPayloads` | 0.6.0 — récepteur : « une grosse charge utile vous attend » (réveil Bluetooth) (`EventChannel("hopcast/pendingPayloads")`). iOS : les avis reçus avant que Dart n'écoute sont rejoués (≤ 32). |
 | `Stream<HopcastOutgoingPendingPayload> outgoingPendingPayloads` | **0.6.0** — émetteur : « cet envoi attend le Wi-Fi avec ce destinataire » (`EventChannel("hopcast/outgoingPendingPayloads")`). |
+| `Stream<HopcastSdkDisabledReason> sdkDisabled` | **0.7.2** — kill switch : émet **une fois** quand le SDK natif s'éteint durablement parce que le client a révoqué la clé SDK (`403 {"error":"sdk key revoked"}` au refresh du jeton) (`EventChannel("hopcast/sdkDisabled")`). Une notification arrivée avant l'écoute Dart est rejouée au premier abonné ; aux lancements suivants rien n'est émis, lire `isDisabled()`. Ensuite tout appel est un no-op silencieux. |
 
 ---
 
@@ -108,11 +110,11 @@ Liens choisis par le SDK :
 | `build(backgroundWifiUpgrade: bool?)` | **iOS uniquement** — récupération Wi-Fi dans une fenêtre d'arrière-plan d'environ 25 s lors d'un réveil Bluetooth (défaut natif `true`). |
 | `build(keepSharingInBackground: bool)` | **Android uniquement** — maintient l'annonce/la découverte en arrière-plan (démarre le service de premier plan `connectedDevice`). Défaut `false`. |
 | `Future<HopcastOfflineTransport?> offlineTransport()` | Diagnostic : `bluetoothAndWifi` = le mode automatique ; toute autre valeur = un transport de migration déprécié. `null` avant `build`. |
-| `Future<HopcastSendFilesResult> trySendFiles({required List<String> endpointIds, required List<String> filePaths, String? metadata, bool? disconnectAfterTransfer})` | Envoi typé : `isStarted` + `transferId`, ou `isRefused` + `refusalReason` (`HopcastSendRefusalReason`). Un refus ne crée rien et n'émet aucun événement. Au-delà du plafond Bluetooth : démarré et **attend le Wi-Fi** quand le pair a `canUpgradeToWifi` (`outgoingPendingPayloads`), refusé `tooLargeForBluetooth` sinon. Les destinataires pas encore connectés sont d'abord invités (attente bornée). `disconnectAfterTransfer` est Android uniquement. |
+| `Future<HopcastSendFilesResult> trySendFiles({required List<String> endpointIds, required List<String> filePaths, String? metadata, bool? disconnectAfterTransfer})` | Envoi typé : `isStarted` + `transferId`, ou `isRefused` + `refusalReason` (`HopcastSendRefusalReason`). Un refus ne crée rien et n'émet aucun événement. Au-delà du plafond Bluetooth : démarré et **attend le Wi-Fi** quand le pair a `canUpgradeToWifi` (`outgoingPendingPayloads`), refusé `tooLargeForBluetooth` sinon. Retour immédiat. **Depuis la 0.7.2** (SDK natifs 0.7.2, les deux plateformes), le SDK connecte lui-même un destinataire découvert mais pas encore relié : l'envoi est `started`, attend la liaison (≤ 25 s, tous les destinataires de l'appel attendent ensemble), et un destinataire toujours pas relié échoue seul avec `transferFailed(connectionTimeout)` + `failed`. `noConnectedRecipient` uniquement quand aucun destinataire n'est connecté ni connu (ids inconnus / perdus). `tooLargeForBluetooth` est décidé immédiatement pour les destinataires connectés, après la liaison pour les autres (alors `transferFailed(tooLargeForBluetooth)`). `disconnectAfterTransfer` est Android uniquement. |
 | `Future<void> cancelTransfer(String transferId)` | Annule un transfert dans n'importe quel état, pour tous les destinataires, depuis l'un ou l'autre côté ; ensuite uniquement `stateChanged(cancelled)` par destinataire. Identifiant inconnu / terminé : sans effet. Accepte aussi un identifiant de lot hérité de `sendFiles`. |
 | `Future<HopcastPeerInfo?> peerInfo(String endpointId)` | Capacités actuelles d'un voisin (`null` si inconnu, ou avec un transport de migration). |
 | `Future<List<HopcastNeighbor>> connectedPeers()` | Voisins avec un lien établi à cet instant. |
-| `Future<void> inviteNeighbors(List<String> endpointIds)` | Demande de connexion. Le mode automatique relie les voisins via Bluetooth de lui-même ; nécessaire uniquement avec un transport de migration. |
+| `Future<void> inviteNeighbors(List<String> endpointIds)` | Demande de connexion. Le mode automatique relie les voisins via Bluetooth de lui-même, et depuis la 0.7.2 `trySendFiles` connecte seul les destinataires découverts non reliés : inutile d'inviter avant d'envoyer des fichiers. Reste utile pour préparer une liaison à l'avance (l'envoi démarre alors aussitôt) ou avant `sendBytes` (qui n'atteint que les voisins connectés), et nécessaire avec un transport de migration. |
 | `Future<bool> sendBytes({required List<String> endpointIds, required Uint8List bytes})` | Petit message ≤ 24 000 octets vers les pairs connectés ; `false` si aucun connecté / trop gros. Reçu sur `appBytes`. |
 
 ### Types
@@ -123,11 +125,12 @@ Liens choisis par le SDK :
 | `HopcastPeer` | `neighbor` (`endpointId`, `displayName`) + `info` (`HopcastPeerInfo?`), `platform`, **`label`** (`info?.alias ?? displayName`, le nom à afficher). |
 | `HopcastPeerInfo` | `platform` (`HopcastPeerPlatform` `ios`/`android`/`unknown`), `links` (`Set<HopcastPeerLink>` `wifi`/`bluetooth`), `wifiCapabilities` (`wifi:nw`, `wifi:p2p`, `wifi:aware`), `maxFileBytes` (`int?`, `null` = pas de limite, un canal Wi-Fi est ouvert ; via Bluetooth `min(local cap, peer cap)`), `isForeground`, **`canUpgradeToWifi`** (`true` = un envoi au-delà de `maxFileBytes` attend le Wi-Fi ; `false` = refusé `tooLargeForBluetooth` : iPhone ↔ Android, Wi-Fi désactivé, Android API < 29), **`alias`** (nom lisible quand `displayName` est un identifiant technique, modes online / hybride ; sinon `null`) ; helpers `hasWifi`, `hasBluetooth`, `fits(totalBytes)`, `wouldBeRefused(totalBytes)`. |
 | `HopcastSendFilesResult` | `.started(transferId)` / `.refused(reason)` ; `isStarted`, `isRefused`, `transferId`, `refusalReason`. |
-| `HopcastSendRefusalReason` | `notReady`, `sourceUnreadable`, `noConnectedRecipient`, `tooLargeForBluetooth`, `unknown`. |
-| `HopcastTransferErrorReason` | `peerDisconnected`, `invitationRejected`, `sourceUnreadable`, `storageFailure`, `payloadFailure`, **`tooLargeForBluetooth`** (trop gros pour le Bluetooth et aucun Wi-Fi possible, constaté après le démarrage — Wi-Fi du destinataire désactivé, Wi-Fi perdu — ou `sendFiles` hérité), `cancelled`, `connectionTimeout` (le canal Wi-Fi attendu ne s'est jamais établi en 10 min), `stalled` (transport de migration Android Nearby), `backendError`, `controlChannelError`, `unknown`. Sur `HopcastTransferEvent.errorReason` et `HopcastTransferOutcome.errorReason`. |
+| `HopcastSendRefusalReason` | `notReady`, `sourceUnreadable`, `noConnectedRecipient` (depuis la 0.7.2 : aucun destinataire connecté **ni connu** ; un destinataire découvert non relié ne le déclenche plus), `tooLargeForBluetooth`, `unknown`. |
+| `HopcastTransferErrorReason` | `peerDisconnected`, `invitationRejected`, `sourceUnreadable`, `storageFailure`, `payloadFailure`, **`tooLargeForBluetooth`** (trop gros pour le Bluetooth et aucun Wi-Fi possible, constaté après le démarrage — Wi-Fi du destinataire désactivé, Wi-Fi perdu — ou `sendFiles` hérité), `cancelled`, `connectionTimeout` (le canal Wi-Fi attendu ne s'est jamais établi en 10 min, ou — depuis la 0.7.2 — un destinataire découvert non relié ne l'a pas été dans les 25 s suivant l'envoi), `stalled` (transport de migration Android Nearby), `backendError`, `controlChannelError`, `unknown`. Sur `HopcastTransferEvent.errorReason` et `HopcastTransferOutcome.errorReason`. |
 | `HopcastTransferState` | `idle`, `invited`, `accepted`, `inProgress`, `finished`, `cancelled`, `failed`, `unknown` ; `isTerminal`. |
 | `HopcastAppBytes` | `from` (`HopcastNeighbor`), `bytes` (`Uint8List`). |
 | `HopcastPendingPayload` | Côté récepteur. `transferId`, `sender`, `totalBytes`, `fileCount`, `mimeType`, `customMetadata` (`Uint8List?`, ≤ 2 048 octets), `preferredWifi` (`nw`/`p2p`/`aware`), `expiresAt` (`DateTime`), `upgrade` (`HopcastPendingUpgrade` `inProgress`/`deferredUntilForeground`/`unavailable`). Délivré une fois par identifiant de transfert ; l'`invitation` suit via Wi-Fi. |
+| `HopcastSdkDisabledReason` | **0.7.2.** Raison de l'extinction du SDK : `sdkKeyRevoked`, `unknown`. |
 | `HopcastOutgoingPendingPayload` | **0.6.0.** Côté émetteur. `transferId`, `recipient` (`HopcastNeighbor`), `expiresAt` (10 min après l'envoi ; ensuite `connectionTimeout`), `upgrade` (`inProgress` jusqu'à la réponse du destinataire, puis éventuellement `deferredUntilForeground`). Une fois par (transfert, destinataire), à nouveau sur `deferredUntilForeground`. |
 
 ### Événements de transfert (ajouts)
@@ -290,5 +293,5 @@ ou `NOT_BUILT`).
 
 | Champ | Type | Notes |
 |---|---|---|
-| `error` | `HopcastIdentityError` | `server`, `invalidResponse`, `notProvisioned`, `transport`, `notBuilt`, `unknown`. |
+| `error` | `HopcastIdentityError` | `server`, `invalidResponse`, `notProvisioned`, `transport`, `notBuilt`, `sdkDisabled` (0.7.2 : la clé SDK a été révoquée, aucun appel réseau), `unknown`. |
 | `statusCode` | `int?` | Statut HTTP quand `error == server`. |

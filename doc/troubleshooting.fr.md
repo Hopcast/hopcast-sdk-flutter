@@ -125,13 +125,29 @@ La raison du refus explique pourquoi ; rien n'a été créé et aucun événemen
 - `notReady` — non construit / non provisionné / libéré.
 - `sourceUnreadable` — aucun fichier lisible aux chemins donnés.
 - `notReady` également tant que `integrationError()` est présent.
-- `noConnectedRecipient` — aucun destinataire connecté (résolvez à nouveau les
-  `endpointId` à partir du dernier instantané de `peers`).
+- `noConnectedRecipient` — aucun destinataire connecté **ni connu** (résolvez à
+  nouveau les `endpointId` à partir du dernier instantané de `peers`). Depuis la
+  0.7.2, un destinataire découvert mais pas encore relié ne le provoque plus :
+  le SDK le connecte lui-même (voir ci-dessous).
 - `tooLargeForBluetooth` — un destinataire n'est joignable qu'en Bluetooth, aucun
   Wi-Fi ne peut s'établir avec lui (`canUpgradeToWifi == false` : iPhone ↔ Android,
   Wi-Fi coupé, Android API < 29) et la taille totale dépasse
   `peerInfo().maxFileBytes`. Réduisez la charge utile sous le plafond (padding
   compris) ou envoyez uniquement aux autres destinataires.
+
+## Envoi démarré, puis un destinataire échoue en `connectionTimeout`
+
+Depuis la 0.7.2 (SDK natifs 0.7.2, les deux plateformes), `trySendFiles`
+connecte lui-même un destinataire découvert mais pas encore relié et attend la
+liaison 25 s au plus. Un destinataire toujours pas relié reçoit alors
+`transferFailed` avec `HopcastTransferErrorReason.connectionTimeout` et
+`stateChanged(failed)` ; les autres destinataires sont servis. Causes
+habituelles : le pair est sorti de portée ou suspendu, Bluetooth coupé de son
+côté. Affichez l'échec et proposez de réessayer. Un envoi mixte (destinataires
+connectés + pas encore reliés) peut retarder les connectés jusqu'à 25 s :
+envoyez en appels séparés si cela compte, ou préparez la liaison avec
+`inviteNeighbors`. Ne lisez pas `isStarted` comme « le pair est connecté » : le
+transfert peut encore attendre la liaison.
 
 ## Rien d'envoyé — `sendFiles` a renvoyé `null` (API dépréciée)
 
@@ -159,3 +175,16 @@ le Bluetooth ne donne pas `null` : un identifiant est renvoyé, puis
 - `error == server` → examinez `statusCode` (401/403 : mauvaise `sdkKey`).
 - `error == transport` → pas de connectivité ; réessayez une fois en ligne.
 - `error == notBuilt` → appelez d'abord `build()`.
+- `error == sdkDisabled` (0.7.2) → la clé SDK embarquée dans ce build a été
+  révoquée (kill switch) : aucun appel réseau n'est fait. Seul un build avec une
+  **nouvelle** clé réactive le SDK.
+
+## Plus rien ne se passe alors que tout fonctionnait (kill switch)
+
+Depuis la 0.7.2 : si le client a révoqué sa clé SDK, le SDK natif s'est éteint
+durablement (ni session cloud, ni appareil à appareil, ni reporting ; chaque
+appel est un no-op silencieux). `isDisabled()` renvoie `true` et `sdkDisabled` a
+émis `sdkKeyRevoked` une fois. Le SDK découvre la révocation au refresh du jeton
+(sur un `401`, et au démarrage du SDK / au retour du réseau si le JWT stocké est
+expiré) : un téléphone révoqué qui touche le réseau est éteint en 24 h environ,
+moteur hors-ligne compris. Publiez un build avec une nouvelle clé SDK.

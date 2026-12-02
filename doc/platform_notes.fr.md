@@ -101,12 +101,21 @@ plan, jamais uniquement sur un minuteur.
 
 ### Premier envoi à un nouveau voisin
 
-En mode automatique, les voisins sont reliés par Bluetooth d'eux-mêmes et
-`trySendFiles` est immédiat. Avec un transport de migration déprécié
-(`iosMultipeer`, `iosNetworkAndMultipeer`), un destinataire doit d'abord être
-connecté : `trySendFiles` l'invite et se résout une fois qu'il l'est (attente
-bornée, ~25 s) ; le `sendFiles` déprécié renvoie immédiatement son identifiant
-de lot et se connecte en arrière-plan.
+`trySendFiles` rend la main aussitôt sur les deux plateformes. En mode
+automatique, les voisins sont reliés par Bluetooth d'eux-mêmes ; un
+destinataire découvert mais pas encore relié (ou, avec un transport de
+migration déprécié comme `iosMultipeer` / `iosNetworkAndMultipeer`, tout
+destinataire pas encore connecté) est connecté **par le SDK natif lui-même**
+depuis la 0.7.2 (SDK natifs 0.7.2, iOS comme Android) : l'envoi est `started`
+et attend la liaison, 25 s au plus pour tous les destinataires de l'appel
+ensemble ; un destinataire toujours pas relié échoue alors seul avec
+`transferFailed(connectionTimeout)` + `failed`, les autres sont servis.
+`noConnectedRecipient` n'est renvoyé que si aucun destinataire n'est connecté
+ni connu (`endpointId` inconnus / perdus). Inutile d'appeler `inviteNeighbors`
+avant d'envoyer ; il reste utile pour préparer une liaison à l'avance. Jusqu'à
+la 0.6.0, le pont iOS invitait et attendait (~25 s) lui-même avant d'appeler le
+SDK ; ce contournement a disparu. Le `sendFiles` déprécié renvoie toujours
+immédiatement son identifiant de lot et se connecte en arrière-plan.
 
 ### Événements de lot
 

@@ -155,6 +155,10 @@ public enum HopcastSDK {
   public static var isProvisioned: Swift.Bool {
     get
   }
+  public static var isDisabled: Swift.Bool {
+    get
+  }
+  public static func setSdkDisabledListener(_ listener: (any HopcastKit.SdkDisabledListener)?)
   public static func clearIdentity()
   public static func builder(deviceId: Swift.String, cacheDirectory: Foundation.URL) -> HopcastKit.HopcastSDK.Builder
   public static var requiredPermissions: [Swift.String] {
@@ -232,6 +236,8 @@ public enum HopcastSDK {
     @discardableResult
     final public func setBackgroundWifiUpgrade(_ enabled: Swift.Bool) -> HopcastKit.HopcastSDK.Builder
     @discardableResult
+    final public func setWatchTogetherEnabled(_ enabled: Swift.Bool) -> HopcastKit.HopcastSDK.Builder
+    @discardableResult
     final public func setAutoAcceptConnections(_ enabled: Swift.Bool) -> HopcastKit.HopcastSDK.Builder
     @discardableResult
     final public func setAutoAcceptTransfers(_ enabled: Swift.Bool) -> HopcastKit.HopcastSDK.Builder
@@ -252,7 +258,21 @@ public enum HopcastIdentityError : Swift.Error, Swift.Equatable {
   case notProvisioned
   case invalidResponse
   case server(statusCode: Swift.Int)
+  case sdkDisabled
   public static func == (a: HopcastKit.HopcastIdentityError, b: HopcastKit.HopcastIdentityError) -> Swift.Bool
+}
+public enum SdkDisabledReason : Swift.String, Swift.Equatable, Swift.Sendable {
+  case sdkKeyRevoked
+  public init?(rawValue: Swift.String)
+  public typealias RawValue = Swift.String
+  public var rawValue: Swift.String {
+    get
+  }
+}
+public protocol SdkDisabledListener : AnyObject {
+  func onSdkDisabled(reason: HopcastKit.SdkDisabledReason)
+}
+extension HopcastKit.SdkDisabledReason : Swift.Codable {
 }
 public protocol AppBytesListener : AnyObject {
   func onAppBytesReceived(from peer: HopcastKit.Neighbor, bytes: Foundation.Data)
@@ -442,6 +462,277 @@ public struct TransferHandoff : Swift.Equatable, Swift.Sendable {
 public protocol TransferHandoffListener : AnyObject {
   func onTransferHandoff(_ handoff: HopcastKit.TransferHandoff)
 }
+public enum WatchTogether {
+  public static let maxMetadataBytes: Swift.Int
+  public static var isAvailable: Swift.Bool {
+    get
+  }
+  public static var currentSession: HopcastKit.WatchTogetherSession? {
+    get
+  }
+  @discardableResult
+  public static func host(source: HopcastKit.WatchTogetherSource, media: HopcastKit.WatchTogetherMedia, options: HopcastKit.WatchTogetherOptions = WatchTogetherOptions(), listener: (any HopcastKit.WatchTogetherListener)?) throws -> HopcastKit.WatchTogetherSession
+  public static func setInvitationListener(_ listener: (any HopcastKit.WatchTogetherInvitationListener)?) throws
+  public static var invitations: [HopcastKit.WatchTogetherInvitation] {
+    get
+  }
+  @discardableResult
+  public static func join(_ invitation: HopcastKit.WatchTogetherInvitation, options: HopcastKit.WatchTogetherOptions = WatchTogetherOptions(), listener: (any HopcastKit.WatchTogetherListener)?) throws -> HopcastKit.WatchTogetherSession
+}
+@_hasMissingDesignatedInitializers final public class WatchTogetherSession {
+  final public let sessionId: Swift.String
+  final public let role: HopcastKit.WatchTogetherRole
+  weak final public var listener: (any HopcastKit.WatchTogetherListener)?
+  final public var state: HopcastKit.WatchTogetherState {
+    get
+  }
+  final public var isMaster: Swift.Bool {
+    get
+  }
+  final public var playbackURL: Foundation.URL? {
+    get
+  }
+  final public var info: HopcastKit.WatchTogetherSessionInfo? {
+    get
+  }
+  final public var participants: [HopcastKit.WatchTogetherParticipant] {
+    get
+  }
+  final public var counters: HopcastKit.WatchTogetherByteCounters {
+    get
+  }
+  final public var stats: HopcastKit.WatchTogetherStats {
+    get
+  }
+  final public func attach(player: any HopcastKit.PlayerClock)
+  final public func detach()
+  final public func play()
+  final public func pause()
+  final public func seek(to seconds: Foundation.TimeInterval)
+  final public func setRate(_ rate: Swift.Float)
+  final public func enableServerSource(_ source: HopcastKit.WatchTogetherHTTPSource, completion: ((HopcastKit.WatchTogetherError?) -> Swift.Void)? = nil)
+  final public func claimMaster()
+  final public func resumeAfterForeground()
+  final public func leave()
+  final public func end()
+  @objc deinit
+}
+public struct WatchTogetherHTTPSource {
+  public var url: Foundation.URL
+  public var headers: [Swift.String : Swift.String]
+  public var sourceGroupId: Swift.String?
+  public init(url: Foundation.URL, headers: [Swift.String : Swift.String] = [:], sourceGroupId: Swift.String? = nil)
+}
+public enum WatchTogetherSource {
+  case file(Foundation.URL)
+  case http(HopcastKit.WatchTogetherHTTPSource)
+}
+public struct WatchTogetherMedia {
+  public var title: Swift.String
+  public var duration: Foundation.TimeInterval?
+  public var contentType: Swift.String?
+  public var metadata: Foundation.Data?
+  public init(title: Swift.String, duration: Foundation.TimeInterval? = nil, contentType: Swift.String? = nil, metadata: Foundation.Data? = nil)
+}
+public struct WatchTogetherOptions {
+  public var cacheDirectory: Foundation.URL?
+  public var keepCacheOnEnd: Swift.Bool
+  public var serverSource: ((HopcastKit.WatchTogetherSessionInfo) -> HopcastKit.WatchTogetherHTTPSource?)?
+  public var probesUnknownDevices: Swift.Bool
+  public init()
+}
+public struct WatchTogetherInvitation : Swift.Hashable {
+  public let sessionId: Swift.String
+  public let hostName: Swift.String
+  public let hostEndpointId: Swift.String
+  public let title: Swift.String
+  public let metadata: Foundation.Data?
+  public let duration: Foundation.TimeInterval?
+  public let isServerStream: Swift.Bool
+  public let sourceGroupId: Swift.String?
+  public let participantCount: Swift.Int?
+  public static func == (a: HopcastKit.WatchTogetherInvitation, b: HopcastKit.WatchTogetherInvitation) -> Swift.Bool
+  public func hash(into hasher: inout Swift.Hasher)
+  public var hashValue: Swift.Int {
+    get
+  }
+}
+public struct WatchTogetherSessionInfo : Swift.Equatable {
+  public let sessionId: Swift.String
+  public let title: Swift.String
+  public let metadata: Foundation.Data?
+  public let contentType: Swift.String
+  public let duration: Foundation.TimeInterval?
+  public let size: Swift.Int64
+  public let isServerStream: Swift.Bool
+  public let sourceGroupId: Swift.String?
+  public static func == (a: HopcastKit.WatchTogetherSessionInfo, b: HopcastKit.WatchTogetherSessionInfo) -> Swift.Bool
+}
+public struct WatchTogetherParticipant : Swift.Hashable {
+  public let id: Swift.String
+  public let name: Swift.String
+  public let isLocal: Swift.Bool
+  public let isHost: Swift.Bool
+  public let isMaster: Swift.Bool
+  public let isConnected: Swift.Bool
+  public let isServerCapable: Swift.Bool
+  public let progress: Swift.Double?
+  public static func == (a: HopcastKit.WatchTogetherParticipant, b: HopcastKit.WatchTogetherParticipant) -> Swift.Bool
+  public func hash(into hasher: inout Swift.Hasher)
+  public var hashValue: Swift.Int {
+    get
+  }
+}
+public enum WatchTogetherRole : Swift.Equatable {
+  case host
+  case guest
+  public static func == (a: HopcastKit.WatchTogetherRole, b: HopcastKit.WatchTogetherRole) -> Swift.Bool
+  public func hash(into hasher: inout Swift.Hasher)
+  public var hashValue: Swift.Int {
+    get
+  }
+}
+public enum WatchTogetherState : Swift.Equatable {
+  case preparing
+  case active
+  case hostLost
+  case needsServerOrSamePlatformPeer
+  case ended(HopcastKit.WatchTogetherEndReason)
+  public static func == (a: HopcastKit.WatchTogetherState, b: HopcastKit.WatchTogetherState) -> Swift.Bool
+}
+public enum WatchTogetherEndReason : Swift.Equatable {
+  case left
+  case endedBy(participantId: Swift.String, name: Swift.String)
+  case sdkDisabled
+  case failed(HopcastKit.WatchTogetherError)
+  public static func == (a: HopcastKit.WatchTogetherEndReason, b: HopcastKit.WatchTogetherEndReason) -> Swift.Bool
+}
+public enum WatchTogetherError : Swift.Error, Swift.Equatable {
+  case notProvisioned
+  case sdkDisabled
+  case notEnabled
+  case alreadyInSession
+  case fileNotFound
+  case emptyFile
+  case sourceUnreachable
+  case rangeNotSupported
+  case sizeMismatch
+  case invitationExpired
+  case wrongRole
+  case storage
+  case metadataTooLarge
+  public static func == (a: HopcastKit.WatchTogetherError, b: HopcastKit.WatchTogetherError) -> Swift.Bool
+  public func hash(into hasher: inout Swift.Hasher)
+  public var hashValue: Swift.Int {
+    get
+  }
+}
+public protocol PlayerClock : AnyObject {
+  var currentTime: Foundation.TimeInterval { get }
+  var isPlaying: Swift.Bool { get }
+  var isBuffering: Swift.Bool { get }
+  func play()
+  func pause()
+  func seek(to seconds: Foundation.TimeInterval)
+  func setRate(_ rate: Swift.Float)
+}
+extension HopcastKit.PlayerClock {
+  public var isBuffering: Swift.Bool {
+    get
+  }
+}
+final public class WatchTogetherCoarseClock {
+  public init()
+  final public func report(_ seconds: Foundation.TimeInterval)
+  final public func setPlaying(_ playing: Swift.Bool)
+  final public func setRate(_ rate: Swift.Double)
+  final public func didSeek(to seconds: Foundation.TimeInterval)
+  final public var currentTime: Foundation.TimeInterval {
+    get
+  }
+  final public var isStalled: Swift.Bool {
+    get
+  }
+  @objc deinit
+}
+public struct WatchTogetherByteCounters : Swift.Equatable {
+  public var peerReceived: Swift.Int64
+  public var peerSent: Swift.Int64
+  public var serverReceived: Swift.Int64
+  public init(peerReceived: Swift.Int64 = 0, peerSent: Swift.Int64 = 0, serverReceived: Swift.Int64 = 0)
+  public static func == (a: HopcastKit.WatchTogetherByteCounters, b: HopcastKit.WatchTogetherByteCounters) -> Swift.Bool
+}
+public struct WatchTogetherPeerStats : Swift.Equatable {
+  public let id: Swift.String
+  public let name: Swift.String
+  public let isLocal: Swift.Bool
+  public let isHost: Swift.Bool
+  public let isMaster: Swift.Bool
+  public let isServerCapable: Swift.Bool
+  public let departed: Swift.Bool
+  public let haveMap: Foundation.Data
+  public let partCount: Swift.Int
+  public let partsHeld: Swift.Int
+  public var progress: Swift.Double {
+    get
+  }
+  public let bufferedAhead: Foundation.TimeInterval?
+  public let position: Foundation.TimeInterval
+  public let isPlaying: Swift.Bool
+  public let driftMs: Swift.Double?
+  public let bytes: HopcastKit.WatchTogetherByteCounters
+  public let stalls: Swift.Int
+  public static func == (a: HopcastKit.WatchTogetherPeerStats, b: HopcastKit.WatchTogetherPeerStats) -> Swift.Bool
+}
+public struct WatchTogetherFlow : Swift.Equatable {
+  public static let originId: Swift.String
+  public let from: Swift.String
+  public let to: Swift.String
+  public let bytes: Swift.Int64
+  public let bitsPerSecond: Swift.Double
+  public static func == (a: HopcastKit.WatchTogetherFlow, b: HopcastKit.WatchTogetherFlow) -> Swift.Bool
+}
+public struct WatchTogetherStats : Swift.Equatable {
+  public let time: Foundation.Date
+  public let participants: [HopcastKit.WatchTogetherPeerStats]
+  public let flows: [HopcastKit.WatchTogetherFlow]
+  public static let empty: HopcastKit.WatchTogetherStats
+  public static func == (a: HopcastKit.WatchTogetherStats, b: HopcastKit.WatchTogetherStats) -> Swift.Bool
+}
+public enum WatchTogetherEvent : Swift.Equatable {
+  case participantJoined(id: Swift.String, name: Swift.String)
+  case participantLeft(id: Swift.String)
+  case hostLost
+  case hostRecovered
+  case masterChanged(participantId: Swift.String, isLocal: Swift.Bool)
+  case stalled(seconds: Swift.Double)
+  case resynced
+  case serverSourceEnabled
+  case serverSourceFailed(HopcastKit.WatchTogetherError)
+  case complete
+  public static func == (a: HopcastKit.WatchTogetherEvent, b: HopcastKit.WatchTogetherEvent) -> Swift.Bool
+}
+public protocol WatchTogetherListener : AnyObject {
+  func onStateChanged(_ session: HopcastKit.WatchTogetherSession, state: HopcastKit.WatchTogetherState)
+  func onPlaybackURLReady(_ session: HopcastKit.WatchTogetherSession, url: Foundation.URL)
+  func onSessionInfo(_ session: HopcastKit.WatchTogetherSession, info: HopcastKit.WatchTogetherSessionInfo)
+  func onParticipantsChanged(_ session: HopcastKit.WatchTogetherSession, participants: [HopcastKit.WatchTogetherParticipant])
+  func onEvent(_ session: HopcastKit.WatchTogetherSession, event: HopcastKit.WatchTogetherEvent)
+}
+extension HopcastKit.WatchTogetherListener {
+  public func onStateChanged(_ session: HopcastKit.WatchTogetherSession, state: HopcastKit.WatchTogetherState)
+  public func onPlaybackURLReady(_ session: HopcastKit.WatchTogetherSession, url: Foundation.URL)
+  public func onSessionInfo(_ session: HopcastKit.WatchTogetherSession, info: HopcastKit.WatchTogetherSessionInfo)
+  public func onParticipantsChanged(_ session: HopcastKit.WatchTogetherSession, participants: [HopcastKit.WatchTogetherParticipant])
+  public func onEvent(_ session: HopcastKit.WatchTogetherSession, event: HopcastKit.WatchTogetherEvent)
+}
+public protocol WatchTogetherInvitationListener : AnyObject {
+  func onInvitation(_ invitation: HopcastKit.WatchTogetherInvitation)
+  func onInvitationWithdrawn(_ invitation: HopcastKit.WatchTogetherInvitation)
+}
+extension HopcastKit.WatchTogetherInvitationListener {
+  public func onInvitationWithdrawn(_ invitation: HopcastKit.WatchTogetherInvitation)
+}
 extension HopcastKit.ConnectionState : Swift.Equatable {}
 extension HopcastKit.ConnectionState : Swift.Hashable {}
 extension HopcastKit.InfraType : Swift.Equatable {}
@@ -457,6 +748,8 @@ extension HopcastKit.TransferErrorReason : Swift.Equatable {}
 extension HopcastKit.TransferErrorReason : Swift.Hashable {}
 extension HopcastKit.TransferState : Swift.Equatable {}
 extension HopcastKit.TransferState : Swift.Hashable {}
+extension HopcastKit.SdkDisabledReason : Swift.Hashable {}
+extension HopcastKit.SdkDisabledReason : Swift.RawRepresentable {}
 extension HopcastKit.PeerPlatform : Swift.Equatable {}
 extension HopcastKit.PeerPlatform : Swift.Hashable {}
 extension HopcastKit.PeerPlatform : Swift.RawRepresentable {}
@@ -471,3 +764,5 @@ extension HopcastKit.ExchangeDirection : Swift.RawRepresentable {}
 extension HopcastKit.TransferHandoff.Status : Swift.Equatable {}
 extension HopcastKit.TransferHandoff.Status : Swift.Hashable {}
 extension HopcastKit.TransferHandoff.Status : Swift.RawRepresentable {}
+extension HopcastKit.WatchTogetherRole : Swift.Hashable {}
+extension HopcastKit.WatchTogetherError : Swift.Hashable {}

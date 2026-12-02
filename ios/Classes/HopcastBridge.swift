@@ -12,7 +12,8 @@ import HopcastKit
 ///
 /// On iOS, the legacy `sendFiles` connects to the recipients first (automatic, bounded
 /// wait) and the bridge emits the same `bulkStarted … bulkFinished` bracket as Android.
-/// `trySendFiles` (0.6.0) also connects first, then returns the native typed result.
+/// `trySendFiles` (0.6.0) calls the native SDK directly: since native 0.7.2 the SDK connects
+/// by itself to discovered-not-linked recipients.
 final class HopcastBridge: NSObject {
 
     static let shared = HopcastBridge()
@@ -41,8 +42,11 @@ final class HopcastBridge: NSObject {
     private var appBytesSink: FlutterEventSink?
     private var pendingSink: FlutterEventSink?
     private var outgoingPendingSink: FlutterEventSink?
+    private var sdkDisabledSink: FlutterEventSink?
     // Main thread only: events received while no Dart listener is attached (replayed once).
     private var bufferedPending: [[String: Any]] = []
+    // Kill switch (0.7.2): notification fired before Dart listened, replayed once on listen.
+    private var pendingSdkDisabled: [String: Any]?
     private var bufferedInvitations: [[String: Any]] = []
 
     // Sender-side terminal outcomes reported before the legacy sendFiles registered its
@@ -126,6 +130,8 @@ final class HopcastBridge: NSObject {
             myDeviceId = config.deviceId
             let mode = config.sdkMode
 
+            // Before build(): the expired-JWT probe at SDK start may reveal the kill switch.
+            HopcastSDK.setSdkDisabledListener(self)
             let builder = HopcastSDK.builder(deviceId: config.deviceId, cacheDirectory: HopcastBridge.inboxDirectory())
                 .setMode(mode)
             if mode != .offlineOnly {
@@ -288,6 +294,9 @@ final class HopcastBridge: NSObject {
     /// True once a device identity is persisted in the Keychain.
     func isProvisioned() -> Bool { HopcastSDK.isProvisioned }
 
+    /// Kill switch (0.7.2): true once the SDK key was revoked (persisted in the Keychain).
+    func isDisabled() -> Bool { HopcastSDK.isDisabled }
+
     /// Drops the persisted identity (Keychain) — the SDK is inert again until the next
     /// successful provision(). Needed on iOS before re-enrolling under a different
     /// sdkKey/userId, since provision() short-circuits while an identity exists.
@@ -429,40 +438,22 @@ final class HopcastBridge: NSObject {
     }
 
     /// Typed send (0.6.0). Calls `completion` on the main thread with `{transferId}` or
-    /// `{refusal}`. Recipients not linked yet are invited first (bounded wait ≤ 25 s);
-    /// the native SDK then decides (e.g. `noConnectedRecipient`, `tooLargeForBluetooth`).
+    /// `{refusal}`. Since native 0.7.2 the SDK connects by itself to recipients that are
+    /// discovered but not linked yet (it waits ≤ 25 s, then reports `transferFailed` with
+    /// `connectionTimeout`): no invite/poll here, the native typed result is returned as is
+    /// (`noConnectedRecipient` only when no recipient is connected or known).
     func trySendFiles(endpointIds: [String], filePaths: [String], metadata: Data?,
                       completion: @escaping ([String: Any]) -> Void) {
         guard isBuilt() else { completion(["refusal": "notReady"]); return }
         let urls = filePaths.map { URL(fileURLWithPath: $0) }
-        let send = {
-            let result = HopcastSDK.trySendFiles(endpointIds: endpointIds, files: urls, metadata: metadata)
-            switch result {
+        let run = {
+            switch HopcastSDK.trySendFiles(endpointIds: endpointIds, files: urls, metadata: metadata) {
             case .started(let transferId): completion(["transferId": transferId])
             case .refused(let reason): completion(["refusal": reason.rawValue])
             @unknown default: completion(["refusal": "unknown"])
             }
         }
-        let connected = connectedNowOnMain()
-        let missing = endpointIds.filter { !connected.contains($0) }
-        if missing.isEmpty { send(); return }
-        HopcastSDK.inviteNeighbors(endpointIds: missing)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            for _ in 0..<125 {
-                guard let self = self else { return }
-                let done: Bool = DispatchQueue.main.sync {
-                    guard self.isBuilt() else { return true }
-                    let now = self.connectedNowOnMain()
-                    return missing.allSatisfy { now.contains($0) }
-                }
-                if done { break }
-                Thread.sleep(forTimeInterval: 0.2)
-            }
-            DispatchQueue.main.async {
-                guard let self = self, self.isBuilt() else { completion(["refusal": "notReady"]); return }
-                send()
-            }
-        }
+        if Thread.isMainThread { run() } else { DispatchQueue.main.async(execute: run) }
     }
 
     static func infoMap(_ info: PeerInfo) -> [String: Any] {
@@ -698,6 +689,15 @@ final class HopcastBridge: NSObject {
         DispatchQueue.main.async { self.outgoingPendingSink = sink }
     }
 
+    func setSdkDisabledSink(_ sink: FlutterEventSink?) {
+        DispatchQueue.main.async {
+            self.sdkDisabledSink = sink
+            guard let sink = sink, let pending = self.pendingSdkDisabled else { return }
+            self.pendingSdkDisabled = nil
+            sink(pending)
+        }
+    }
+
     func setOnlineSink(_ sink: FlutterEventSink?) {
         DispatchQueue.main.async { self.onlineSink = sink }
     }
@@ -787,6 +787,23 @@ extension HopcastBridge: DeviceDiscoveryListener {
         DispatchQueue.main.async {
             self.neighborsSink?(payload)
             self.emitPeers()
+        }
+    }
+}
+
+// MARK: - SdkDisabledListener (0.7.2, kill switch)
+
+extension HopcastBridge: SdkDisabledListener {
+    /// Called once, on the main thread, when the SDK shut itself down (revoked SDK key).
+    func onSdkDisabled(reason: SdkDisabledReason) {
+        NSLog("HopcastBridge: SDK disabled (\(reason.rawValue))")
+        let m: [String: Any] = ["reason": reason.rawValue]
+        DispatchQueue.main.async {
+            if let sink = self.sdkDisabledSink {
+                sink(m)
+            } else {
+                self.pendingSdkDisabled = m
+            }
         }
     }
 }

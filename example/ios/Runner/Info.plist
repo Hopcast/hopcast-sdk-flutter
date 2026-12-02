@@ -27,7 +27,7 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<!-- ============================================================ -->
-	<!--   Hopcast — required entries (HopcastKit 0.6.0).         -->
+	<!--   Hopcast — required entries (HopcastKit 0.6.0+).        -->
 	<!--   build() checks all of them; if one is missing the SDK does  -->
 	<!--   not start its engine and reports integrationError.          -->
 	<!--   NSBonjourServices: _<serviceId>._tcp, here "hopcastdemo"     -->

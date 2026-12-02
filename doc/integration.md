@@ -5,7 +5,7 @@ For the full API surface see [api.md](api.md); for platform-specific behaviour
 see [platform_notes.md](platform_notes.md). French version:
 [integration.fr.md](integration.fr.md).
 
-**There is no transport to choose.** The native SDKs 0.6.0 run one automatic
+**There is no transport to choose.** The native SDKs (0.6.0+, currently 0.7.2) run one automatic
 mode: Bluetooth LE for discovery, wake-up, messages and small files, and a
 silent switch to peer-to-peer Wi-Fi for large files between phones of the same
 platform (iPhone: Network.framework / AWDL; Android: Wi-Fi Direct, Wi-Fi Aware
@@ -57,7 +57,7 @@ dependencies:
   hopcast_flutter:
     git:
       url: https://github.com/Hopcast/hopcast-sdk-flutter
-      ref: 0.6.0   # release tag
+      ref: 0.7.2   # release tag
 ```
 
 ```bash
@@ -244,7 +244,7 @@ it for you: start `HopcastService` (or your own service) from your native code.
 
 ### 2.5 The native AAR (Maven)
 
-Since 0.6.0 the SDK (`fr.hopcast:sdk-hopcast-android:0.6.0`, binary only, R8
+Since 0.6.0 the SDK (`fr.hopcast:sdk-hopcast-android:0.7.2`, binary only, R8
 hardened) is resolved from the **public static Maven repository**
 `https://raw.githubusercontent.com/Hopcast/hopcast-sdk-android/main/maven`. The
 plugin injects that repository (restricted to the `fr.hopcast` group) into
@@ -330,7 +330,7 @@ by itself from the configuration of the last successful `build()` (see
 
 ### 3.3 The XCFramework (HopcastKit)
 
-The SDK is the public binary `HopcastKit.xcframework` 0.6.0 (device + simulator
+The SDK is the public binary `HopcastKit.xcframework` 0.7.2 (device + simulator
 slices, library evolution, iOS 14+), vendored by the plugin's podspec from
 `ios/Frameworks/` — nothing to declare. In the published package it is already
 in place. (Plugin ≤ 0.4.x vendored a privately built `HopcastSDKKit`; the
@@ -480,7 +480,7 @@ degrades to "no push".
 
 ### From plugin 0.4.x
 
-1. Bump the dependency to `ref: 0.6.0`. The 0.4.x Dart API still compiles.
+1. Bump the dependency to `ref: 0.7.2`. The 0.4.x Dart API still compiles.
 2. **Add the requirements of §R**: the five iOS `Info.plist` entries (0.4.x only
    needed the local network ones) and, on Android, the `connectedDevice`
    foreground service (§2.4b); raise the app `minSdk` to 26. Without them the

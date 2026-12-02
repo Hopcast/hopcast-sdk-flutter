@@ -20,6 +20,10 @@ enum HopcastIdentityError {
   /// [HopcastFlutter.provision] was called before [HopcastFlutter.build].
   notBuilt,
 
+  /// The SDK key was revoked (kill switch): the SDK is shut down until a build
+  /// ships a new key. See [HopcastFlutter.sdkDisabled]. Since 0.7.2.
+  sdkDisabled,
+
   /// Any other failure.
   unknown;
 

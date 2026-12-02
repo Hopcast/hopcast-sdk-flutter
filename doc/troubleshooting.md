@@ -121,13 +121,28 @@ The refusal reason tells why; nothing was created and no event follows:
 - `notReady` — not built / not provisioned / released.
 - `sourceUnreadable` — no readable file at the given paths.
 - `notReady` also while `integrationError()` is set.
-- `noConnectedRecipient` — no recipient connected (re-resolve `endpointId`s from
-  the latest `peers` snapshot).
+- `noConnectedRecipient` — no recipient connected **or known** (re-resolve
+  `endpointId`s from the latest `peers` snapshot). Since 0.7.2 a recipient that
+  is discovered but not linked yet no longer causes it: the SDK connects to it
+  itself (see below).
 - `tooLargeForBluetooth` — a recipient is reachable over Bluetooth only, no
   Wi-Fi can come up with it (`canUpgradeToWifi == false`: iPhone ↔ Android,
   Wi-Fi off, Android API < 29) and the total size exceeds
   `peerInfo().maxFileBytes`. Shrink the payload under the cap (padding
   included) or send to the other recipients only.
+
+## Send started, then a recipient fails with `connectionTimeout`
+
+Since 0.7.2 (native 0.7.2, both platforms) `trySendFiles` connects by itself to
+a recipient that is discovered but not linked yet and waits for the link at
+most 25 s. A recipient still not linked then gets `transferFailed` with
+`HopcastTransferErrorReason.connectionTimeout` and `stateChanged(failed)`; the
+other recipients are served. Typical causes: the peer went out of range or was
+suspended, Bluetooth off on its side. Show the failure and offer a retry. A
+mixed send (connected + not-yet-linked recipients) can delay the connected ones
+by up to 25 s: send in separate calls if that matters, or warm the link up with
+`inviteNeighbors` beforehand. Do not read `isStarted` as "the peer is
+connected": the transfer may still be waiting for the link.
 
 ## Nothing sent — `sendFiles` returned `null` (deprecated API)
 
@@ -155,3 +170,16 @@ recipient.
 - `error == server` → inspect `statusCode` (401/403: wrong `sdkKey`).
 - `error == transport` → no connectivity; retry once online.
 - `error == notBuilt` → call `build()` first.
+- `error == sdkDisabled` (0.7.2) → the SDK key this build embeds was revoked
+  (kill switch): no network call is made. Only a build shipping a **new** key
+  brings the SDK back.
+
+## Everything silently does nothing after working before (kill switch)
+
+Since 0.7.2: if the tenant revoked its SDK key, the native SDK shut down for
+good (no cloud session, no device-to-device, no reporting; every call is a
+silent no-op). `isDisabled()` returns `true` and `sdkDisabled` emitted
+`sdkKeyRevoked` once. The SDK meets the revocation on a token refresh (on a
+`401`, and at SDK start / when connectivity returns if the stored JWT has
+expired), so a revoked phone that touches the network is shut down within about
+24 h, offline engine included. Ship a build with a new SDK key.

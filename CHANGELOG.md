@@ -2,6 +2,54 @@
 
 All notable changes to `hopcast_flutter` are documented here.
 
+## 0.7.2 — 2026-12-03
+
+Wraps the native SDKs **0.7.2** (iOS `HopcastKit`, was 0.6.0 — Android
+`fr.hopcast:sdk-hopcast-android`, was 0.6.0). Release notes (EN / FR):
+[doc/RELEASE_NOTES-0.7.2.md](doc/RELEASE_NOTES-0.7.2.md) ·
+[doc/RELEASE_NOTES-0.7.2.fr.md](doc/RELEASE_NOTES-0.7.2.fr.md). No Dart API
+removed or changed; no new `Info.plist` / manifest entry; wire protocol
+unchanged (0.7.2 phones exchange with 0.6.0 phones).
+
+### Changed
+
+- **Sending to a discovered, not yet connected neighbour works on both
+  platforms.** Native 0.7.2 `trySendFiles` / `sendFiles` connect by themselves
+  to discovered-not-linked recipients: the send is `started`, waits for the
+  link (≤ 25 s, all recipients of the call together), and a recipient still not
+  linked fails alone with `transferFailed(connectionTimeout)` + `failed`.
+  `noConnectedRecipient` is now returned only when no recipient is connected or
+  known. `tooLargeForBluetooth` for a not-yet-linked recipient is decided once
+  linked (`transferFailed(tooLargeForBluetooth)`).
+- iOS bridge: `trySendFiles` calls the native SDK directly. The 0.6.0
+  invite-and-poll workaround (up to 25 s before calling the SDK) is removed — it
+  would have doubled the wait. Android already called the SDK directly. The
+  deprecated `sendFiles` keeps its `bulkStarted … bulkFinished` bracket.
+- Docs: `trySendFiles`, `inviteNeighbors` (optional for files, still useful to
+  warm a link up or before `sendBytes`), `noConnectedRecipient`,
+  `connectionTimeout`, platform notes and troubleshooting updated.
+- Native SDK references in `tool/native_sdks.env` (single source of truth):
+  Android 0.7.2, iOS 0.7.2 (release asset + SwiftPM checksum).
+
+### Added
+
+- **SDK key revocation kill switch** (native 0.7.2 on both platforms; prepared
+  as an unreleased 0.6.1). `HopcastFlutter.sdkDisabled`
+  (`Stream<HopcastSdkDisabledReason>`, channel `hopcast/sdkDisabled`): emitted
+  once when the native SDK shuts down for good after
+  `403 {"error":"sdk key revoked"}` on the token refresh; a notification fired
+  before Dart listens is kept natively and replayed to the first listener.
+  `HopcastFlutter.isDisabled()` (method `isDisabled`).
+  `HopcastIdentityError.sdkDisabled` (`provision` with the revoked key, no
+  network call). The bridges register the native `SdkDisabledListener` before
+  the native `build()`, so the expired-JWT probe at SDK start is never missed.
+- `test/hopcast_sdk_disabled_test.dart` (mocked channels).
+
+### Not exposed
+
+- Watch Together (native 0.7.x, iOS and Android) is **not** exposed by the
+  Flutter plugin; it stays off (opt-in natively, never enabled by the plugin).
+
 ## 0.6.0
 
 Released 2026-11-04. Wraps the native SDKs **0.6.0** (iOS `HopcastKit`, was

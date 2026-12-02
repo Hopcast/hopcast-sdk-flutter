@@ -9,7 +9,7 @@ import HopcastKit
 ///   MethodChannel  "hopcast/methods"
 ///   EventChannel   "hopcast/neighbors"   -> [ {endpointId, displayName} ]
 ///   EventChannel   "hopcast/transfers"   -> typed maps ("type": invitation, transferProgress…)
-///   (+ peers, appBytes, pendingPayloads, outgoingPendingPayloads, online, handoffs)
+///   (+ peers, appBytes, pendingPayloads, outgoingPendingPayloads, online, handoffs, sdkDisabled)
 ///
 /// Auto-registered by the Flutter plugin loader (the pubspec declares
 /// `ios: pluginClass: HopcastPlugin`) — nothing to add in the host `AppDelegate`.
@@ -29,6 +29,7 @@ public class HopcastPlugin: NSObject, FlutterPlugin {
     private static let appBytes = "hopcast/appBytes"
     private static let pendingPayloads = "hopcast/pendingPayloads"
     private static let outgoingPendingPayloads = "hopcast/outgoingPendingPayloads"
+    private static let sdkDisabled = "hopcast/sdkDisabled"
 
     public static func register(with registrar: FlutterPluginRegistrar) {
         // Classic templates register plugins inside didFinishLaunching: build early from here
@@ -63,6 +64,9 @@ public class HopcastPlugin: NSObject, FlutterPlugin {
         // 0.6.0-rc2
         FlutterEventChannel(name: outgoingPendingPayloads, binaryMessenger: messenger)
             .setStreamHandler(SinkStreamHandler { HopcastBridge.shared.setOutgoingPendingPayloadsSink($0) })
+        // 0.7.2 — kill switch
+        FlutterEventChannel(name: sdkDisabled, binaryMessenger: messenger)
+            .setStreamHandler(SinkStreamHandler { HopcastBridge.shared.setSdkDisabledSink($0) })
     }
 
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -114,6 +118,9 @@ public class HopcastPlugin: NSObject, FlutterPlugin {
 
         case "isProvisioned":
             result(bridge.isProvisioned())
+
+        case "isDisabled":
+            result(bridge.isDisabled())
 
         case "clearIdentity":
             bridge.clearIdentity()
@@ -245,6 +252,7 @@ extension HopcastPlugin {
             case .notProvisioned: return ["kind": "notProvisioned"]
             case .invalidResponse: return ["kind": "invalidResponse"]
             case .server(let statusCode): return ["kind": "server", "statusCode": statusCode]
+            case .sdkDisabled: return ["kind": "sdkDisabled"]
             @unknown default: return ["kind": "unknown"]
             }
         }

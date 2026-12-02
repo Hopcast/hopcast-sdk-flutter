@@ -18,6 +18,7 @@ import fr.hopcast.sdk.listeners.OnAppBytesReceivedListener
 import fr.hopcast.sdk.listeners.OnlineEventListener
 import fr.hopcast.sdk.listeners.PeerLinksListener
 import fr.hopcast.sdk.listeners.PendingPayloadListener
+import fr.hopcast.sdk.listeners.SdkDisabledListener
 import fr.hopcast.sdk.listeners.TransferHandoffListener
 import fr.hopcast.sdk.listeners.TransferListener
 import fr.hopcast.sdk.model.IntegrationRequirement
@@ -55,6 +56,9 @@ object HopcastBridge {
     private var appBytesSink: EventChannel.EventSink? = null
     private var pendingSink: EventChannel.EventSink? = null
     private var outgoingPendingSink: EventChannel.EventSink? = null
+    private var sdkDisabledSink: EventChannel.EventSink? = null
+    // Kill switch (0.7.2): notification fired before Dart listened, replayed once on listen.
+    @Volatile private var pendingSdkDisabled: Map<String, Any?>? = null
 
     // Effective transport after build (NEARBY keeps the 0.4.x stop/start sharing refresh).
     @Volatile private var effectiveTransport: OfflineTransport? = null
@@ -112,6 +116,15 @@ object HopcastBridge {
             )
             main.post { outgoingPendingSink?.success(map) }
         }
+    }
+
+    // Kill switch (0.7.2): the native SDK shut itself down (revoked SDK key). Called once,
+    // on the main thread.
+    private val sdkDisabledListener = SdkDisabledListener { reason ->
+        Log.w(TAG, "SDK disabled: $reason")
+        val map = mapOf<String, Any?>("reason" to camel(reason.name))
+        val sink = sdkDisabledSink
+        if (sink != null) main.post { sink.success(map) } else pendingSdkDisabled = map
     }
 
     private val appBytesListener = OnAppBytesReceivedListener { peer, bytes ->
@@ -207,6 +220,8 @@ object HopcastBridge {
             cacheDir.mkdirs()
             val name = deviceId.ifBlank { DEFAULT_DEVICE_ID }
             myDeviceId = name
+            // Before build(): the expired-JWT probe at SDK start may reveal the kill switch.
+            HopcastSDK.setSdkDisabledListener(sdkDisabledListener)
             HopcastSDK.Builder(
                 name,
                 context.applicationContext,
@@ -374,6 +389,9 @@ object HopcastBridge {
 
     /** True once a device identity is persisted (requires [build] on Android). */
     fun isProvisioned(): Boolean = built && HopcastSDK.isProvisioned
+
+    /** Kill switch (0.7.2): true once the SDK key was revoked (requires [build] on Android). */
+    fun isDisabled(): Boolean = built && HopcastSDK.isDisabled
 
     fun getRequiredPermissions(): List<String> = HopcastSDK.getRequiredPermissions()
 
@@ -546,6 +564,15 @@ object HopcastBridge {
 
     fun setOutgoingPendingPayloadsSink(sink: EventChannel.EventSink?) {
         outgoingPendingSink = sink
+    }
+
+    fun setSdkDisabledSink(sink: EventChannel.EventSink?) {
+        sdkDisabledSink = sink
+        val pending = pendingSdkDisabled
+        if (sink != null && pending != null) {
+            pendingSdkDisabled = null
+            main.post { sink.success(pending) }
+        }
     }
 
     /** Recomputes the peers snapshot (neighbours + current PeerInfo) and emits it. */

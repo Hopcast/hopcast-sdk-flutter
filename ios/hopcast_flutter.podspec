@@ -14,7 +14,7 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'hopcast_flutter'
-  s.version          = '0.6.0'
+  s.version          = '0.7.2'
   s.summary          = 'Hopcast device-to-device (D2D) file sharing for Flutter (iOS).'
   s.description      = <<-DESC
 Flutter/iOS bridge to the Hopcast SDK (device-to-device file sharing: offline, online and hybrid modes).

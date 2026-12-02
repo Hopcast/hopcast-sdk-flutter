@@ -4,7 +4,7 @@ description: >-
   proprietary core ships as hardened binaries (an Android AAR from Maven, an
   iOS XCFramework vendored in this package); consumers only see the thin,
   typed Dart/Kotlin/Swift glue.
-version: 0.6.0
+version: 0.7.2
 publish_to: none
 
 environment:

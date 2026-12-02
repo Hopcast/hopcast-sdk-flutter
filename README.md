@@ -54,7 +54,7 @@ facade and never see the SDK internals.
 | | Android | iOS |
 |---|---|---|
 | Device-to-device engine | API 26+ (Android 8.0); large files over Wi-Fi Direct on API 29+ | iOS 15+ |
-| Native core | `fr.hopcast:sdk-hopcast-android:0.6.0` (Maven) | `HopcastKit.xcframework` 0.6.0 (vendored) |
+| Native core | `fr.hopcast:sdk-hopcast-android:0.7.2` (Maven) | `HopcastKit.xcframework` 0.7.2 (vendored) |
 | Required by `build()` | SDK manifest permissions (merged), a `connectedDevice` foreground service | `NSBluetoothAlwaysUsageDescription`, `NSLocalNetworkUsageDescription`, `UIBackgroundModes` `bluetooth-central` + `bluetooth-peripheral`, `NSBonjourServices` `_<serviceId>._tcp` |
 | Registration | Automatic (plugin loader) | Automatic (plugin loader), early native build on launch |
 
@@ -74,7 +74,7 @@ dependencies:
   hopcast_flutter:
     git:
       url: https://github.com/Hopcast/hopcast-sdk-flutter
-      ref: 0.6.0
+      ref: 0.7.2
 ```
 
 Then run `flutter pub get`. The plugin auto-registers on both platforms — no
@@ -179,6 +179,58 @@ In online / hybrid mode peers advertise their backend id: show `peer.label`
 (the human name, `HopcastPeerInfo.alias`). See
 [Integration guide §6](doc/integration.md#6-online-mode-optional).
 
+## SDK key revocation (kill switch)
+
+Since 0.7.2. When the tenant revokes its SDK key in the Hopcast console, the
+token refresh answers `403 {"error":"sdk key revoked"}` and the native SDK
+shuts down for good: no cloud session, no device-to-device, no reporting; every
+call becomes a silent no-op, the credentials are purged, the local reporting
+queue is kept.
+
+```dart
+hopcast.sdkDisabled.listen((reason) {
+  // Emitted once (HopcastSdkDisabledReason.sdkKeyRevoked). Log it or hide the
+  // sharing features; nothing else to do.
+});
+if (await hopcast.isDisabled()) { /* already disabled at this launch */ }
+
+// At every launch while not provisioned. No network call when disabled for
+// the same key; the new key of a new build brings the SDK back.
+if (!await hopcast.isProvisioned()) {
+  await hopcast.provision(sdkKey: kHopcastSdkKey, userId: user.id);
+  // throws HopcastIdentityException(error: HopcastIdentityError.sdkDisabled)
+  // with the revoked key
+}
+```
+
+**Detection latency.** The SDK does not poll the key. It meets the revocation
+on a token refresh: on a `401` (reporting flush, cloud session) and **at SDK
+start and whenever connectivity returns, if the stored JWT is already expired**
+(one attempt, silent on network failure). With 24 h JWTs, a revoked phone that
+touches the network at least once is shut down **within about 24 h, offline
+device-to-device included**. A phone that never gets network again keeps its
+offline engine.
+
+## What's new in 0.7.2
+
+Released 2026-12-03. Native SDKs 0.7.2 (iOS HopcastKit, Android
+`sdk-hopcast-android`), both was 0.6.0:
+
+- **Sending to a discovered, not yet connected neighbour works on both
+  platforms**: the native SDK connects to it by itself. `trySendFiles` returns
+  `started` at once; a recipient not linked within **25 s** fails alone with
+  `transferFailed(connectionTimeout)`. `noConnectedRecipient` only when no
+  recipient is connected or known. No need to `inviteNeighbors` before
+  sending. The iOS bridge's own invite-and-wait workaround is gone.
+- **SDK key revocation kill switch**: `sdkDisabled`, `isDisabled()`,
+  `HopcastIdentityError.sdkDisabled` (see above).
+- No Dart API removed or changed, no new `Info.plist` / manifest entry, wire
+  protocol unchanged (0.7.2 phones exchange with 0.6.0 phones). Watch Together
+  (native 0.7.x) is **not** exposed by the Flutter plugin.
+
+**Read the [release notes](doc/RELEASE_NOTES-0.7.2.md)**: handle
+`transferFailed(connectionTimeout)` per recipient.
+
 ## What's new in 0.6.0
 
 Released 2026-11-04. Native SDKs 0.6.0 (iOS HopcastKit, Android
@@ -221,7 +273,7 @@ English · [Français](#documentation-en-français)
 - **[Troubleshooting](doc/troubleshooting.md)** — integration errors,
   permissions, no discovery, refused sends.
 - **[Snippets](doc/snippets.md)** — copy-paste discovery / send / receive.
-- **[Release notes 0.6.0 + migration](doc/RELEASE_NOTES-0.6.0.md)** · [CHANGELOG](CHANGELOG.md).
+- **[Release notes 0.7.2](doc/RELEASE_NOTES-0.7.2.md)** · [Release notes 0.6.0 + migration](doc/RELEASE_NOTES-0.6.0.md) · [CHANGELOG](CHANGELOG.md).
 
 A fully runnable demo lives in **[`example/`](example/)** — integration check,
 live neighbours with capabilities, multi-select send with progress, "too large
@@ -280,7 +332,7 @@ Android depuis Maven, XCFramework `HopcastKit` iOS).
 
 ### Installation
 
-Dépendance git épinglée sur une étiquette de version (`ref: 0.6.0`, voir plus
+Dépendance git épinglée sur une étiquette de version (`ref: 0.7.2`, voir plus
 haut), puis `flutter pub get`. L'enregistrement est automatique sur les deux
 plateformes. La configuration plateforme est **obligatoire** (vérifiée par le
 SDK) : voir le **[guide d'intégration](doc/integration.fr.md)**. La clé SDK
@@ -325,6 +377,42 @@ if (r.refusalReason == HopcastSendRefusalReason.tooLargeForBluetooth) {
 }
 ```
 
+### Révocation de la clé SDK (kill switch)
+
+Depuis la 0.7.2. Quand le client révoque sa clé SDK, le refresh du jeton répond
+`403 {"error":"sdk key revoked"}` : le SDK natif s'éteint durablement (ni
+session cloud, ni appareil à appareil, ni reporting ; toutes les API deviennent
+des no-op, les credentials sont purgés, la file de reporting est conservée).
+`sdkDisabled` émet une fois (`HopcastSdkDisabledReason.sdkKeyRevoked`),
+`isDisabled()` lit l'état aux lancements suivants, `provision` avec la même clé
+lève `HopcastIdentityError.sdkDisabled` sans réseau ; la nouvelle clé d'un
+nouveau build réactive le SDK. **Latence** : pas de sondage ; refresh sur un
+`401`, et au démarrage du SDK / au retour du réseau si le JWT stocké est déjà
+expiré. Avec des JWT de 24 h, un téléphone révoqué qui touche le réseau est
+éteint en 24 h environ, moteur hors-ligne compris.
+
+### Nouveautés 0.7.2
+
+Publiée le 2026-12-03. SDK natifs 0.7.2 (iOS HopcastKit, Android
+`sdk-hopcast-android`), tous deux en 0.6.0 auparavant.
+
+- **L'envoi à un voisin découvert mais pas encore connecté fonctionne sur les
+  deux plateformes** : le SDK natif le connecte lui-même. `trySendFiles` renvoie
+  `started` aussitôt ; un destinataire non relié en **25 s** échoue seul avec
+  `transferFailed(connectionTimeout)`. `noConnectedRecipient` uniquement si
+  aucun destinataire n'est connecté ni connu. Plus besoin d'`inviteNeighbors`
+  avant d'envoyer. Le contournement du pont iOS (inviter puis attendre) a
+  disparu.
+- **Kill switch sur révocation de la clé SDK** : `sdkDisabled`, `isDisabled()`,
+  `HopcastIdentityError.sdkDisabled` (voir ci-dessus).
+- Aucune API Dart retirée ni modifiée, aucune nouvelle entrée `Info.plist` /
+  manifeste, protocole inchangé (les téléphones 0.7.2 échangent avec les
+  téléphones 0.6.0). Watch Together (SDK natifs 0.7.x) n'est **pas** exposé par
+  le plugin Flutter.
+
+**Lire les [notes de version](doc/RELEASE_NOTES-0.7.2.fr.md)** : gérer
+`transferFailed(connectionTimeout)` par destinataire.
+
 ### Nouveautés 0.6.0
 
 Publiée le 2026-11-04. SDK natifs 0.6.0 (iOS HopcastKit, Android
@@ -359,6 +447,6 @@ pas les téléphones 0.4.x.
   arrière-plan, emplacement des fichiers reçus.
 - **[Dépannage](doc/troubleshooting.fr.md)** — erreurs d'intégration,
   permissions, aucune découverte, envois refusés.
-- **[Notes de version 0.6.0 + migration](doc/RELEASE_NOTES-0.6.0.fr.md)**.
+- **[Notes de version 0.7.2](doc/RELEASE_NOTES-0.7.2.fr.md)** · [Notes de version 0.6.0 + migration](doc/RELEASE_NOTES-0.6.0.fr.md).
 - Cycle de vie et extraits de code : [lifecycle.md](doc/lifecycle.md),
   [snippets.md](doc/snippets.md) (en anglais).

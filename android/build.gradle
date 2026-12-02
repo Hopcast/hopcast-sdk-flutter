@@ -1,5 +1,5 @@
 group = "fr.hopcast.flutter"
-version = "0.6.0"
+version = "0.7.2"
 
 buildscript {
     ext.kotlin_version = "2.1.0"
@@ -25,7 +25,7 @@ buildscript {
 //   the Gradle property `hopcastMavenLocal=true`) to resolve fr.hopcast:* from
 //   ~/.m2 first (`./gradlew publishToMavenLocal` in the Android SDK repo).
 // Both repositories are restricted to the `fr.hopcast` group.
-def hopcastSdkVersion = "0.6.0"
+def hopcastSdkVersion = "0.7.2"
 def hopcastPublicMaven = "https://raw.githubusercontent.com/Hopcast/hopcast-sdk-android/main/maven"
 def hopcastUseMavenLocal = (System.getenv("HOPCAST_MAVEN_LOCAL") == "1") ||
         (rootProject.findProperty("hopcastMavenLocal")?.toString() == "true")

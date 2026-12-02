@@ -11,7 +11,10 @@ enum HopcastSendRefusalReason {
   /// No readable, non-empty file among `filePaths`.
   sourceUnreadable,
 
-  /// None of the recipients is connected (or the list is empty).
+  /// None of the recipients is connected or known (or the list is empty).
+  /// Since 0.7.2 a recipient that is discovered but not linked yet does not
+  /// cause this refusal: the SDK connects to it by itself (≤ 25 s, then
+  /// `transferFailed` with `connectionTimeout`).
   noConnectedRecipient,
 
   /// A recipient is reachable over Bluetooth only, no Wi-Fi channel can be

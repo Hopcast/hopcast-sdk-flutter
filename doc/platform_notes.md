@@ -94,12 +94,20 @@ Timers do not run while suspended: resend your own unacknowledged messages on
 
 ### First send to a new peer
 
-In the automatic mode neighbours are linked over Bluetooth by themselves and
-`trySendFiles` is immediate. With a deprecated migration transport
-(`iosMultipeer`, `iosNetworkAndMultipeer`) a recipient must be connected first:
-`trySendFiles` invites it and resolves once it is (bounded wait, ~25 s); the
-deprecated `sendFiles` returns its bulk id immediately and connects in the
-background.
+`trySendFiles` returns at once on both platforms. In the automatic mode
+neighbours are linked over Bluetooth by themselves; a recipient that is
+discovered but not linked yet (or, with a deprecated migration transport such
+as `iosMultipeer` / `iosNetworkAndMultipeer`, any recipient not connected yet)
+is connected **by the native SDK itself** since 0.7.2 (native 0.7.2, iOS and
+Android alike): the send is `started` and waits for the link, at most 25 s for
+all recipients of the call together; a recipient still not linked then fails
+alone with `transferFailed(connectionTimeout)` + `failed`, the others are
+served. `noConnectedRecipient` is only returned when no recipient is connected
+or known (unknown / lost `endpointId`s). No need to call `inviteNeighbors`
+before sending; it remains useful to warm a link up ahead of time. Up to 0.6.0
+the iOS bridge invited and waited (~25 s) itself before calling the SDK; that
+workaround is gone. The deprecated `sendFiles` still returns its bulk id
+immediately and connects in the background.
 
 ### Bulk events
 
